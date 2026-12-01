@@ -1,7 +1,8 @@
-import { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Search, CloseOutlined } from '@capra/icons';
 import { computeLaneOrder } from '../../lib/layout';
 import { END_ROUTE_ID } from '../../lib/topology';
+import { configRoutePathsForSource, type ConfigRule } from '../../lib/routeConfigMatch';
 import {
   LANES,
   visualLaneOf,
@@ -13,14 +14,37 @@ import {
   type GroupProductFilter,
   type NodeKind,
   type StatusFilter,
+  type HealthStatus,
+  type VolumeUnit,
 } from '../../lib/types';
-import { NodeCard, OP_STATUS_KINDS, type RuleLike } from './NodeCard';
+import { NodeCard, type RuleLike } from './NodeCard';
+import { deriveNodeStatus, deriveRouteRuleStatuses } from './nodeStatus';
+import { computeActiveLaneConfigSets, computeConfigTrace, incomingRuleIdsFor, type ConfigTrace } from './configTrace';
+import {
+  DEFAULT_LANE_CONTROL,
+  LANE_TITLE,
+  computeActiveLaneSourceSets,
+  computeTopSourceIds,
+  computeUnhealthyFlowScope,
+  filterLaneNodes,
+  hasVolume,
+  intersects,
+  passesRestrictions,
+  sourceIdsOfNode,
+  sourceIdsOfRule,
+  type LaneControlState,
+  type LaneControls,
+  type LaneRestriction,
+} from './laneFiltering';
 import { CaptureIcon } from './CaptureIcon';
+import { narrowsSummary, totalsFromEndpoints, totalsFromNodes, type CanvasVolumeTotals } from '../../lib/volumeTotals';
+import { HEALTH_APPEARANCE } from '../../lib/health';
 import { buildEdgePath, buildLoopbackEdgePath, leftAnchor, rightAnchor, type Rect } from './geometry';
-import { type ComponentStats, type SignalPathMetrics } from '../../lib/topologyConfigOnlyMetrics';
+import { type SignalPathMetrics } from '../../lib/topologyConfigOnlyMetrics';
 import type { FunctionErrorLogEntry } from '../../api/logs';
 import type { WorkerStatusRow } from '../../api/workers';
-import { healthFromWorkerRows, workerRowsForNode } from '../../hooks/useWorkerStatus';
+import { workerRowsForNode } from '../../hooks/useWorkerStatus';
+import { type SourceCategoryFilter } from '../../lib/sourceCategory';
 import './FlowCanvas.css';
 
 /**
@@ -32,16 +56,6 @@ import './FlowCanvas.css';
  * `nodeHighlightState`/`edgeSourceIds`, driven by this page's own real per-source attribution
  * rather than a graph walk) are all real, data-driven behavior.
  */
-
-const LANE_TITLE: Record<NodeKind, string> = {
-  source: 'Sources',
-  prePipeline: 'Pre-Processing',
-  routes: 'Routes',
-  pipeline: 'Pipelines',
-  postPipeline: 'Post-Processing',
-  destination: 'Destinations',
-  outputRouter: 'Destinations',
-};
 
 const CLEAR_Y = 22;
 const EDGE_WIDTH = 2;
@@ -101,84 +115,6 @@ function FlowAnimationOverlay({ path, magnitude, style }: { path: string; magnit
   }
 }
 
-function hasVolume(stats: ComponentStats | undefined): boolean {
-  return (stats?.inEvents ?? 0) > 0 || (stats?.outEvents ?? 0) > 0;
-}
-
-/** Real per-card status filtering — `stats`/`workerRows` are the same data `NodeCard` itself
- *  already reads for its own headline numbers and op-status color, so a card that matches here is
- *  always consistent with what it visibly shows. Routes is exempt entirely at the call site below
- *  (it's a single table node with no card-level stats of its own — the same reasoning it's already
- *  exempt from the per-lane search). */
-function matchesStatusFilter(
-  node: GraphNode,
-  stats: ComponentStats | undefined,
-  workerRows: WorkerStatusRow[] | undefined,
-  filter: StatusFilter,
-): boolean {
-  switch (filter) {
-    case 'all':
-      return true;
-    case 'enabled':
-      return !node.disabled;
-    case 'active':
-      // Real data flowing through this component in the selected timeframe — events actually
-      // observed, not just "configured and enabled."
-      return hasVolume(stats);
-    case 'nodata':
-      // Enabled (a user would expect traffic) but nothing real has been observed.
-      return !node.disabled && !hasVolume(stats);
-    case 'unhealthy': {
-      // Only the three kinds with a real per-worker connector status even have a `HealthStatus` of
-      // their own (see `OP_STATUS_KINDS`) — every other kind never matches this filter, since there's
-      // no real signal to call it "blocked"/"degraded" from.
-      if (!OP_STATUS_KINDS.has(node.kind)) return false;
-      const health = healthFromWorkerRows(workerRows);
-      return health === 'blocked' || health === 'degraded';
-    }
-  }
-}
-
-/** The real Source(s) a given component is attributable to — its own id, if it's a Source itself,
- *  else the `sourceNodeId`s from its own already-computed per-source attribution
- *  (`SignalPathMetrics.byNodeId`/`byRuleId`, the same data the Sources table and the capture default
- *  filter both already read). This is what the per-lane search filters below use to propagate a
- *  match across component *types* — a real cross-lane connection, not a label-text coincidence. */
-function sourceIdsOfNode(node: GraphNode, metrics: SignalPathMetrics | undefined): Set<string> {
-  if (node.kind === 'source') return new Set([node.id]);
-  const sources = metrics?.byNodeId.get(node.id)?.sources ?? [];
-  const result = new Set<string>();
-  for (const s of sources) {
-    // A normal row's own `sourceNodeId` already names the one real Source it's attributed to. An
-    // Output Router "Multiple Sources" row (see `SourceShare.attributedSourceIds`'s own doc
-    // comment) has no single real source of its own — its placeholder `sourceNodeId` would never
-    // match anything real, so this unions in every one of the router's own genuine member sources
-    // instead, letting the connecting line color correctly and a hover on any of them still
-    // include this row's own destination, rather than reading as permanently unattributed.
-    if (s.attributedSourceIds) for (const id of s.attributedSourceIds) result.add(id);
-    else result.add(s.sourceNodeId);
-  }
-  return result;
-}
-
-function sourceIdsOfRule(ruleId: string, metrics: SignalPathMetrics | undefined): Set<string> {
-  const sources = metrics?.byRuleId.get(ruleId)?.sources ?? [];
-  return new Set(sources.map((s) => s.sourceNodeId));
-}
-
-function intersects(a: Set<string>, b: Set<string>): boolean {
-  for (const id of a) if (b.has(id)) return true;
-  return false;
-}
-
-/** `true` when `nodeSourceIds` overlaps *every* one of `activeSets` — the same "reachable from
- *  every currently-active lane filter at once" AND semantics the real Signal Path page's own
- *  cross-lane connectivity restriction uses, just computed from real per-source attribution here
- *  instead of a live edge walk. An empty `activeSets` (nothing filtered anywhere) always passes. */
-function connectivityOk(nodeSourceIds: Set<string>, activeSets: Set<string>[]): boolean {
-  return activeSets.every((set) => intersects(nodeSourceIds, set));
-}
-
 /** The real Source(s) actually flowing across this specific connection right now — not just "this
  *  wiring exists per config" (every edge's own previous, uniform treatment). Its own emptiness (no
  *  overlap at all) is what backs both the edge's own grey-vs.-highlighted-blue coloring
@@ -218,13 +154,39 @@ function edgeSourceIds(edge: GraphEdge, fromNode: GraphNode, toNode: GraphNode, 
 
 /** End-to-end hover highlight — `'none'` when nothing's hovered anywhere, `'highlighted'` when
  *  this node shares a real attributed Source with whatever's currently hovered, `'dimmed'`
- *  otherwise. Routes has no card-level attribution of its own (same reasoning as `edgeSourceIds`),
- *  so it's treated as always "on the path" for any active hover — it's the one shared hub every
- *  real, routed flow passes through — rather than dimmed for lack of its own direct signal. */
+ *  otherwise.
+ *
+ *  Routes has no card-level attribution of its own (same reasoning as `edgeSourceIds`), so it is
+ *  judged by its own rule rows instead: the card is on the path when at least one of its rules is.
+ *  It used to light for *any* active hover on the grounds that every routed flow passes through it —
+ *  true, but a QuickConnect leg is not a routed flow. It bypasses the table entirely, so hovering
+ *  one lit a hub its data never touches. */
 function nodeHighlightState(node: GraphNode, hoveredSourceIds: Set<string> | undefined, metrics: SignalPathMetrics | undefined): 'none' | 'highlighted' | 'dimmed' {
   if (!hoveredSourceIds) return 'none';
-  if (node.kind === 'routes') return hoveredSourceIds.size > 0 ? 'highlighted' : 'none';
+  if (node.kind === 'routes') {
+    if (hoveredSourceIds.size === 0) return 'none';
+    const tableRules = (node.raw as { routes?: RuleLike[] } | undefined)?.routes ?? [];
+    // The container is never *highlighted*, only ever left alone or dimmed. Routes is a lane of rule
+    // rows, and each row carries its own highlight (`ruleHighlightStates`); lighting the box as well
+    // painted the whole table as "on the path" when a single rule in it was.
+    return tableRules.some((rule) => intersects(sourceIdsOfRule(rule.id, metrics), hoveredSourceIds)) ? 'none' : 'dimmed';
+  }
   return intersects(sourceIdsOfNode(node, metrics), hoveredSourceIds) ? 'highlighted' : 'dimmed';
+}
+
+/** The same highlight, decided from the configured path instead of attribution — a node is on the
+ *  path when an edge of that path touches it. Routes stays highlighted for the same reason it does
+ *  above: every routed flow passes through it. */
+function configTraceHighlightState(node: GraphNode, trace: ConfigTrace, graph: FlowGraph): 'none' | 'highlighted' | 'dimmed' {
+  // Same rule as `nodeHighlightState`: the table is on the path only when one of its rules is. A
+  // QuickConnect trace carries no rules at all, and must not light the hub it bypasses.
+  // Same as `nodeHighlightState`: the container is never highlighted, only left alone or dimmed.
+  if (node.kind === 'routes') return trace.ruleIds.size > 0 ? 'none' : 'dimmed';
+  for (const edge of graph.edges) {
+    if (!trace.edgeIds.has(edge.id)) continue;
+    if (edge.fromId === node.id || edge.toId === node.id) return 'highlighted';
+  }
+  return 'dimmed';
 }
 
 export interface SignalPathCaptureContext {
@@ -235,16 +197,18 @@ export interface SignalPathCaptureContext {
    *  attribution (`SignalPathMetrics.byNodeId`) to pre-fill the capture filter. */
   nodeId: string;
   kind: NodeKind;
+  /** Routes only: the specific rule this checkpoint sits beside, so the capture can be pre-filled
+   *  from that rule's own attributed Sources (`SignalPathMetrics.byRuleId`) rather than left blank
+   *  for want of a single upstream set to attribute the whole table to. */
+  ruleId?: string;
 }
-
-interface LaneControlState {
-  search: string;
-}
-const DEFAULT_LANE_CONTROL: LaneControlState = { search: '' };
 
 export interface FlowCanvasProps {
   graph: FlowGraph;
   statusFilter: StatusFilter;
+  /** The top bar's Source-type switcher. Narrows the Sources lane only — see the filter chain in
+   *  the lane renderer for why the other lanes are deliberately left alone. */
+  sourceCategory: SourceCategoryFilter;
   onSelectNode: (node: GraphNode) => void;
   onSelectRule: (rule: RuleLike) => void;
   onCapture: (context: SignalPathCaptureContext) => void;
@@ -294,11 +258,33 @@ export interface FlowCanvasProps {
   topSourcesEnabled?: boolean;
   /** How many Sources the filter above narrows down to when on — `state.topSourcesCount`. */
   topSourcesCount?: number;
+  /** Every lane's own search text, held by the page so switching canvas style keeps it. */
+  laneControls: LaneControls;
+  /** Components whose paths stay drawn after the pointer leaves — see the pin toggle on each card
+   *  or chip. A pin is a hover that outlives the pointer, so pinned and hovered components merge
+   *  into one active set rather than competing. Held by the page, not the canvas, so pins survive
+   *  switching between the two canvas styles. */
+  pinnedIds?: ReadonlySet<string>;
+  /** Pins or unpins one component. Absent means this canvas renders no pin affordance at all. */
+  onTogglePin?: (id: string) => void;
+  /** Reports this canvas's own IN/OUT/Reduction figures so the page can show them above the canvas
+   *  — the canvas is what knows which components survived the lane filters, and which one is
+   *  focused. Fires with one focused component's own figures while something is hovered, and with
+   *  the whole visible canvas otherwise. See `lib/volumeTotals.ts`. */
+  onTotalsChange?: (totals: CanvasVolumeTotals | undefined) => void;
+  /** Which unit the summary figures above the canvas are reported in — and nothing else.
+   *  Every component here keeps showing both events and bytes where it has them, so this is not
+   *  a page-wide mode: it exists so the four tiles can answer in the same unit as the other
+   *  views' tiles. Defaults to events, which is what this canvas reported before the top bar
+   *  offered a choice. */
+  totalsUnit?: VolumeUnit;
+  onLaneControlsChange: (update: (prev: LaneControls) => LaneControls) => void;
 }
 
 export function FlowCanvas({
   graph,
   statusFilter,
+  sourceCategory,
   onSelectNode,
   onSelectRule,
   onCapture,
@@ -312,6 +298,12 @@ export function FlowCanvas({
   onFilterChange,
   topSourcesEnabled = false,
   topSourcesCount = 10,
+  laneControls,
+  onLaneControlsChange,
+  onTotalsChange,
+  totalsUnit = 'events',
+  pinnedIds,
+  onTogglePin,
 }: FlowCanvasProps) {
   const lanes = useMemo(() => computeLaneOrder(graph), [graph]);
   const nodeById = useMemo(() => new Map(graph.nodes.map((n) => [n.id, n])), [graph]);
@@ -327,8 +319,9 @@ export function FlowCanvas({
   // per-source attribution (`activeLaneSourceSets` below) — the same "filter one type, narrow the
   // related ones too" behavior the real Signal Path page's own `computeConnectivityRestriction`
   // provides, computed here from this page's own already-real per-source attribution data
-  // (`SignalPathMetrics.byNodeId`/`byRuleId`) instead of a live edge/reachability walk.
-  const [laneControls, setLaneControls] = useState<Partial<Record<NodeKind, LaneControlState>>>({});
+  // (`SignalPathMetrics.byNodeId`/`byRuleId`) instead of a live edge/reachability walk. The state
+  // itself lives on the page (`SignalPathPage`), not here, so a search survives switching between
+  // this canvas and the compact one.
 
   // One real-source-id set per lane that currently has an active text query — a node/rule anywhere
   // in the graph stays visible only if its own attributed sources overlap *every* one of these sets
@@ -336,22 +329,46 @@ export function FlowCanvas({
   // Routes is excluded as a *contributor* here (its own lane has no card-level attribution of its
   // own to seed from — matched rule ids are handled separately, see the render loop below), but its
   // rule rows are still narrowed *by* other lanes' restrictions, same as every other component.
-  const activeLaneSourceSets = useMemo(() => {
-    const entries: { lane: NodeKind; ids: Set<string> }[] = [];
-    for (const { lane, nodes: laneNodes } of lanes) {
-      if (lane === 'routes') continue;
-      const q = (laneControls[lane]?.search ?? '').trim().toLowerCase();
-      if (!q) continue;
-      const matched = new Set<string>();
-      for (const n of laneNodes) {
-        if (n.label.toLowerCase().includes(q)) {
-          for (const sid of sourceIdsOfNode(n, metrics)) matched.add(sid);
-        }
-      }
-      if (matched.size > 0) entries.push({ lane, ids: matched });
+  const activeLaneSourceSets = useMemo(
+    () => computeActiveLaneSourceSets(lanes, laneControls, metrics),
+    [lanes, laneControls, metrics],
+  );
+  // The config half of that restriction: what the matched components reach according to config, for
+  // the window where attribution can't answer. See `computeActiveLaneConfigSets`.
+  const activeLaneConfigSets = useMemo(() => computeActiveLaneConfigSets(lanes, laneControls, graph), [lanes, laneControls, graph]);
+
+  /**
+   * Every component's status, and every rule's, for colouring the edges — the same derivation the
+   * cards paint themselves with, so a line and the component it arrives at can never disagree.
+   *
+   * Routes is absent by design: the card has no status, only its rules do.
+   */
+  const statusById = useMemo(() => {
+    const m = new Map<string, HealthStatus>();
+    for (const node of graph.nodes) {
+      if (node.kind === 'routes') continue;
+      m.set(
+        node.id,
+        deriveNodeStatus(
+          node,
+          metrics?.byNodeId.get(node.id),
+          workerStatusByNodeId ? workerRowsForNode(node, workerStatusByNodeId) : undefined,
+        ),
+      );
     }
-    return entries;
-  }, [lanes, laneControls, metrics]);
+    return m;
+  }, [graph, metrics, workerStatusByNodeId]);
+
+  const ruleStatusById = useMemo(() => {
+    const m = new Map<string, HealthStatus>();
+    for (const node of graph.nodes) {
+      if (node.kind !== 'routes') continue;
+      for (const [ruleId, status] of deriveRouteRuleStatuses(node, metrics, (id) => graph.nodes.some((n) => n.id === id))) {
+        m.set(ruleId, status);
+      }
+    }
+    return m;
+  }, [graph, metrics]);
 
   // "Top N Active" filter — the real ids of the top `topSourcesCount` *active* Source nodes by
   // volume (the larger of each Source's own `inEvents`/`outEvents`, since a Source's own real
@@ -366,19 +383,10 @@ export function FlowCanvas({
   // this is on — the only restriction while it's active is this real top-N-active set itself.
   // Routes is exempt from it entirely, same as it's already exempt from every real status filter
   // value — see `routesOtherSets` in the render loop below, which deliberately never includes this.
-  const topSourceIds = useMemo(() => {
-    if (!topSourcesEnabled) return undefined;
-    const sourceNodes = graph.nodes.filter((n) => n.kind === 'source');
-    const ranked = sourceNodes
-      .map((n) => {
-        const stats = metrics?.byNodeId.get(n.id);
-        return { id: n.id, volume: Math.max(stats?.inEvents ?? 0, stats?.outEvents ?? 0) };
-      })
-      .filter((r) => r.volume > 0)
-      .sort((a, b) => b.volume - a.volume)
-      .slice(0, topSourcesCount);
-    return new Set(ranked.map((r) => r.id));
-  }, [graph.nodes, metrics, topSourcesEnabled, topSourcesCount]);
+  const topSourceIds = useMemo(
+    () => computeTopSourceIds(graph, metrics, topSourcesEnabled, topSourcesCount),
+    [graph, metrics, topSourcesEnabled, topSourcesCount],
+  );
 
   // While "Top N Active" is on, it fully replaces the ordinary status filter rather than combining
   // with it (mutual exclusivity — see the doc comment above) — every lane's own per-node status
@@ -391,24 +399,88 @@ export function FlowCanvas({
   // every card/edge below renders 'highlighted'/'dimmed' by checking its own attribution against
   // it (see `nodeHighlightState`/`edgeSourceIds`). `undefined` means nothing's hovered anywhere.
   const [hoveredKey, setHoveredKey] = useState<{ kind: 'node' | 'rule'; id: string } | undefined>(undefined);
+  /** Everything whose path should be drawn right now: every pin, plus whatever is hovered. Pins and
+   *  hover merge rather than compete — hovering while pins are up adds to what is lit, so a reader
+   *  can compare a pinned flow against a passing one without losing either. */
+  const activeKeys = useMemo(() => {
+    const keys: { kind: 'node' | 'rule'; id: string }[] = [...(pinnedIds ?? [])].map((id) => ({ kind: 'node' as const, id }));
+    if (hoveredKey && !(hoveredKey.kind === 'node' && pinnedIds?.has(hoveredKey.id))) keys.push(hoveredKey);
+    return keys;
+  }, [pinnedIds, hoveredKey]);
+
+  /** One active component's own attributed Sources. Routes' own card has no card-level attribution
+   *  to trace *from* (only its individual rule rows do, the `'rule'` branch) — pointing at the card
+   *  itself is a no-op, not "highlight everything," which would just read as broken. */
+  const sourceIdsOfKey = useCallback(
+    (key: { kind: 'node' | 'rule'; id: string }) => {
+      if (key.kind === 'rule') return sourceIdsOfRule(key.id, metrics);
+      const node = nodeById.get(key.id);
+      if (!node || node.kind === 'routes') return undefined;
+      return sourceIdsOfNode(node, metrics);
+    },
+    [nodeById, metrics],
+  );
+
   const hoveredSourceIds = useMemo(() => {
-    if (!hoveredKey) return undefined;
-    if (hoveredKey.kind === 'rule') return sourceIdsOfRule(hoveredKey.id, metrics);
-    const node = nodeById.get(hoveredKey.id);
-    // Routes' own card has no card-level attribution to hover *from* (only its individual rule
-    // rows do, the `'rule'` branch above) — hovering the card itself is a no-op, not "highlight
-    // everything," which would just read as broken.
-    if (!node || node.kind === 'routes') return undefined;
-    return sourceIdsOfNode(node, metrics);
-  }, [hoveredKey, nodeById, metrics]);
+    if (activeKeys.length === 0) return undefined;
+    const union = new Set<string>();
+    let anyTraceable = false;
+    for (const key of activeKeys) {
+      const ids = sourceIdsOfKey(key);
+      if (!ids) continue;
+      anyTraceable = true;
+      for (const id of ids) union.add(id);
+    }
+    // `undefined` (nothing traceable) and an empty set are different answers: the first leaves the
+    // canvas in its plain state, the second is a real "this carries nothing", which dims everything.
+    return anyTraceable ? union : undefined;
+  }, [activeKeys, sourceIdsOfKey]);
+
+  /**
+   * The same config fallback the compact canvas uses (`configTrace.ts`), so both styles answer a
+   * hover identically. In a window where nothing flowed there is no attribution to highlight from,
+   * and this canvas dimmed the entire diagram — while the compact one, a switch away, drew the full
+   * configured path. Only ever consulted when attribution is genuinely empty; real observed data
+   * always wins.
+   */
+  const hoverConfigTrace: ConfigTrace | undefined = useMemo(() => {
+    if (activeKeys.length === 0) return undefined;
+    const hasAttribution = (key: { kind: 'node' | 'rule'; id: string }) =>
+      key.kind === 'rule'
+        ? sourceIdsOfRule(key.id, metrics).size > 0
+        : (() => {
+            const node = nodeById.get(key.id);
+            if (!node || node.kind === 'routes') return true; // nothing to fall back to.
+            const rules = (graph.nodes.find((n) => n.kind === 'routes')?.raw as { routes: RuleLike[] } | undefined)?.routes ?? [];
+            const ids = sourceIdsOfNode(node, metrics);
+            return ids.size > 0 && rules.some((r) => intersects(sourceIdsOfRule(r.id, metrics), ids));
+          })();
+    // All or nothing across the active set, deliberately: the render below picks *one* highlighting
+    // model for the whole canvas (config-traced or attribution-traced), so mixing them per pin would
+    // need a per-component decision this model does not have. Real observed data still wins whenever
+    // any active component has it; the config fallback is for the window where nothing flowed.
+    if (activeKeys.some(hasAttribution)) return undefined;
+    const merged: ConfigTrace = { edgeIds: new Set<string>(), ruleIds: new Set<string>(), reachesEndRoute: false };
+    for (const key of activeKeys) {
+      const trace = computeConfigTrace(graph, key.kind === 'rule' ? `rule:${key.id}` : key.id);
+      // A key can resolve to no configured path at all (a component wired to nothing) — that is a
+      // real answer, and it contributes nothing rather than blocking the other pins.
+      if (!trace) continue;
+      for (const id of trace.edgeIds) merged.edgeIds.add(id);
+      for (const id of trace.ruleIds) merged.ruleIds.add(id);
+      if (trace.reachesEndRoute) merged.reachesEndRoute = true;
+    }
+    return merged;
+  }, [activeKeys, nodeById, metrics, graph]);
 
   const containerRef = useRef<HTMLDivElement>(null);
   const nodeRefs = useRef(new Map<string, HTMLDivElement>());
   const laneRefs = useRef(new Map<NodeKind, HTMLDivElement>());
-  const [rects, setRects] = useState<{ nodes: Map<string, Rect>; lanes: Map<NodeKind, Rect>; ruleRows: Map<string, Rect> }>({
+  const [rects, setRects] = useState<{ nodes: Map<string, Rect>; lanes: Map<NodeKind, Rect>; ruleRows: Map<string, Rect>; laneHeaderHeight: number }>({
     nodes: new Map(),
     lanes: new Map(),
     ruleRows: new Map(),
+    laneHeaderHeight: 0,
   });
 
   const measure = useCallback(() => {
@@ -428,7 +500,14 @@ export function FlowCanvas({
       const id = el.getAttribute('data-rule-row-id');
       if (id) ruleRowRects.set(id, toRect(el));
     });
-    setRects({ nodes: nodeRects, lanes: laneRects, ruleRows: ruleRowRects });
+    // `offsetHeight`, not a measured rect: these headers are sticky, so their client rect is
+    // wherever they are currently pinned, which `toRect`'s own `+ scrollTop` would then turn into
+    // the wrong content coordinate if a measure happened while scrolled. Their height never moves.
+    let laneHeaderHeight = 0;
+    container.querySelectorAll<HTMLElement>('.flow-lane-header').forEach((el) => {
+      laneHeaderHeight = Math.max(laneHeaderHeight, el.offsetHeight);
+    });
+    setRects({ nodes: nodeRects, lanes: laneRects, ruleRows: ruleRowRects, laneHeaderHeight });
   }, []);
 
   useLayoutEffect(() => {
@@ -452,7 +531,7 @@ export function FlowCanvas({
   //
   // `metrics`/`workerStatusByNodeId` are also real inputs to which nodes end up in the DOM, not
   // just `statusFilter`/`laneControls` themselves: `matchesStatusFilter`'s 'active'/'nodata'
-  // cases read `hasVolume(stats)` (from `metrics`) and its 'unhealthy' case reads
+  // cases derive the node's status from `stats` (via `deriveNodeStatus`) and its 'unhealthy' case reads
   // `healthFromWorkerRows(workerRows)` (from `workerStatusByNodeId`), and the per-lane search's own
   // cross-lane attribution (`sourceIdsOfNode`) reads `metrics` too. Both resolve asynchronously,
   // independently of the graph itself and well after this component's first mount — a real,
@@ -482,8 +561,14 @@ export function FlowCanvas({
     }[] = [];
     let detourFanIndex = 0;
 
+    // The band a lane-skipping detour routes through when it can find no gap among the lanes it
+    // skips: below every lane header, above every card. It used to be 30px *above* the lanes, in a
+    // strip of padding reserved for it at the very top of the canvas — but the headers are sticky
+    // and opaque now, so a line up there is behind them at any scroll depth, and that reserved
+    // strip was what made the headers slide before pinning. A lane's own `gap` leaves ~16px between
+    // its header and its first card; 8px into that clears both.
     const allLaneTops = [...rects.lanes.values()].map((r) => r.y);
-    const topClearY = allLaneTops.length ? Math.min(...allLaneTops) - 30 : CLEAR_Y;
+    const topClearY = allLaneTops.length ? Math.min(...allLaneTops) + rects.laneHeaderHeight + 8 : CLEAR_Y;
 
     function bottomClearYFor(lane: NodeKind): number {
       const laneNodeBottoms = graph.nodes
@@ -492,8 +577,10 @@ export function FlowCanvas({
         .filter((r): r is Rect => r !== undefined)
         .map((r) => r.y + r.height);
       if (laneNodeBottoms.length > 0) return Math.max(...laneNodeBottoms) + 24;
+      // Nothing in this lane to clear, so just under its own header — the same band `topClearY`
+      // uses, resolved per lane rather than across all of them.
       const laneRect = rects.lanes.get(lane);
-      return laneRect ? laneRect.y + 40 : topClearY;
+      return laneRect ? laneRect.y + rects.laneHeaderHeight + 8 : topClearY;
     }
     const prePipelineBottomClearY = bottomClearYFor('prePipeline');
     const postPipelineBottomClearY = bottomClearYFor('postPipeline');
@@ -529,7 +616,27 @@ export function FlowCanvas({
       return candidates.reduce((best, c) => (Math.abs(c - targetY) < Math.abs(best - targetY) ? c : best));
     }
 
+    // An edge *into* Routes carries no rule id of its own — Cribl decides the rule at dispatch — so
+    // it is resolved here into one line per rule that genuinely receives this origin's traffic, using
+    // the same resolver the compact canvas uses. Every one of these lines used to land on a single
+    // point just below the card's top edge, which is what made Sources read as feeding the table
+    // rather than the rules inside it.
+    const expandedEdges: { edge: GraphEdge; ruleId?: string }[] = [];
     for (const edge of graph.edges) {
+      const fromNode = nodeById.get(edge.fromId);
+      const toNode = nodeById.get(edge.toId);
+      if (fromNode && toNode && toNode.kind === 'routes' && (edge.routeIds ?? []).length === 0) {
+        const rules = (toNode.raw as { routes: RuleLike[] } | undefined)?.routes ?? [];
+        const resolved = incomingRuleIdsFor({ graph, origin: fromNode, rules, metrics });
+        if (resolved.length > 0) {
+          for (const ruleId of resolved) expandedEdges.push({ edge, ruleId });
+          continue;
+        }
+      }
+      expandedEdges.push({ edge });
+    }
+
+    for (const { edge, ruleId } of expandedEdges) {
       const fromNode = nodeById.get(edge.fromId);
       const toNode = nodeById.get(edge.toId);
       const fromRect = rects.nodes.get(edge.fromId);
@@ -543,7 +650,16 @@ export function FlowCanvas({
       const from = fromRuleRowRect
         ? { x: fromRect.x + fromRect.width, y: fromRuleRowRect.y + fromRuleRowRect.height / 2 }
         : rightAnchor(fromRect);
-      const to = toNode.kind === 'routes' ? { x: toRect.x, y: toRect.y + Math.min(18, toRect.height / 2) } : leftAnchor(toRect);
+      // The resolved rule's own row, so the line lands where that rule sits in the table. A row
+      // filtered out of the card has no rect, in which case the card's top edge stands in rather than
+      // the line being dropped.
+      const toRuleRowRect = ruleId ? rects.ruleRows.get(ruleId) : undefined;
+      const to =
+        toNode.kind !== 'routes'
+          ? leftAnchor(toRect)
+          : toRuleRowRect
+            ? { x: toRect.x, y: toRuleRowRect.y + toRuleRowRect.height / 2 }
+            : { x: toRect.x, y: toRect.y + Math.min(18, toRect.height / 2) };
 
       let path: string;
       const isSameLaneLoopback = (edge.kind === 'chain' || edge.kind === 'routerRule') && fromLane === toLane;
@@ -603,23 +719,49 @@ export function FlowCanvas({
         path = buildEdgePath(from, to, detour);
       }
 
-      const edgeIds = edgeSourceIds(edge, fromNode, toNode, metrics);
+      const allEdgeIds = edgeSourceIds(edge, fromNode, toNode, metrics);
+      // A rule-resolved line carries only the Sources that rule actually receives, so hovering one
+      // Source lights the line into its own rule rather than every rule the origin can reach.
+      const ruleSourceIds = ruleId ? sourceIdsOfRule(ruleId, metrics) : undefined;
+      const edgeIds =
+        ruleSourceIds && ruleSourceIds.size > 0 ? new Set([...allEdgeIds].filter((id) => ruleSourceIds.has(id))) : allEdgeIds;
       const active = edgeIds.size > 0;
+      // Lines are coloured by component status, the same language the compact canvas uses and the
+      // same one every card, chip and rule row already speaks. They used to be coloured by whether
+      // traffic had been observed on them — accent blue against neutral grey — which meant the two
+      // canvases said different things with the same line, and neither said what a reader is
+      // actually tracing: where the trouble is. Observed traffic still drives the flow animation
+      // below (`active`), which is what that signal is genuinely good for.
+      //
+      // A rule-resolved line into Routes takes that rule's own status; every other line takes the
+      // status of the component it arrives at, falling back to where it came from for an edge whose
+      // far end has none of its own.
+      const edgeStatus: HealthStatus =
+        (ruleId ? ruleStatusById.get(ruleId) : undefined) ?? statusById.get(toNode.id) ?? statusById.get(fromNode.id) ?? 'inert';
       // `edge-line--active`/`edge-line--dimmed` are the real, shared hover-highlight classes
       // (`FlowCanvas.css`) — reused here for the identical purpose the real Signal Path canvas
       // already uses them for, just driven by real source-attribution overlap instead of a graph
       // walk. `undefined` (nothing hovered anywhere) adds neither, leaving every edge at its own
       // plain active/inactive color with no highlight/dim on top.
-      const hoverClass = hoveredSourceIds ? (intersects(edgeIds, hoveredSourceIds) ? 'edge-line--active' : 'edge-line--dimmed') : undefined;
+      const hoverClass = hoverConfigTrace
+        ? hoverConfigTrace.edgeIds.has(edge.id) && (!ruleId || hoverConfigTrace.ruleIds.has(ruleId))
+          ? 'edge-line--active'
+          : 'edge-line--dimmed'
+        : hoveredSourceIds
+          ? intersects(edgeIds, hoveredSourceIds)
+            ? 'edge-line--active'
+            : 'edge-line--dimmed'
+          : undefined;
       elements.push({
-        key: edge.id,
+        key: ruleId ? `${edge.id}#${ruleId}` : edge.id,
         path,
         strokeWidth: edge.disabled ? EDGE_WIDTH_DISABLED : EDGE_WIDTH,
-        // Real events flowing across this specific connection (`edge-line--config`, the same accent
-        // blue this app has always used) vs. wired per config but nothing currently observed
-        // (`edge-line--default`, an existing shared neutral-grey class — see `edgeSourceIds`'s own
-        // doc comment for exactly what "flowing" means per edge shape).
-        className: ['edge-line', active ? 'edge-line--config' : 'edge-line--default', edge.disabled && 'edge-line--disabled', hoverClass]
+        className: [
+          'edge-line',
+          `edge-line--${HEALTH_APPEARANCE[edgeStatus]}`,
+          edge.disabled && 'edge-line--disabled',
+          hoverClass,
+        ]
           .filter(Boolean)
           .join(' '),
         fromId: edge.fromId,
@@ -629,7 +771,7 @@ export function FlowCanvas({
       });
     }
     return elements;
-  }, [graph, rects, nodeById, laneIndexOf, metrics, hoveredSourceIds]);
+  }, [graph, rects, nodeById, laneIndexOf, metrics, hoveredSourceIds, hoverConfigTrace, statusById, ruleStatusById]);
 
   // --- Capture icons — same 4 checkpoints as the real page (Before Pre-Processing / Before Routes
   //     / Before Post-Processing / Before Destination), positioned the same way. Each icon carries
@@ -638,7 +780,17 @@ export function FlowCanvas({
   //     unlike the real page's own `upstreamSourceInputKeys`, since this page's metrics module already
   //     computes genuine per-source attribution for every node directly. ---
   const captureIcons = useMemo(() => {
-    const icons: { key: string; x: number; y: number; level: CaptureLevel; label: string; groupId: string; nodeId: string; kind: NodeKind }[] = [];
+    const icons: {
+      key: string;
+      x: number;
+      y: number;
+      level: CaptureLevel;
+      label: string;
+      groupId: string;
+      nodeId: string;
+      kind: NodeKind;
+      ruleId?: string;
+    }[] = [];
     const hasOutgoing = new Set(graph.edges.map((e) => e.fromId));
     const hasIncoming = new Set(graph.edges.map((e) => e.toId));
     for (const node of graph.nodes) {
@@ -658,16 +810,29 @@ export function FlowCanvas({
         });
       }
       if (node.kind === 'routes' && hasIncoming.has(node.id)) {
-        icons.push({
-          key: `cap1:${node.id}`,
-          x: rect.x - DETOUR_BUFFER,
-          y: rect.y + Math.min(18, rect.height / 2),
-          level: 1,
-          label: node.label,
-          groupId,
-          nodeId: node.id,
-          kind: node.kind,
-        });
+        // One checkpoint per rule box, not one for the table. Each rule is its own component on the
+        // canvas now, and a capture scoped to the rule you pointed at is the whole value of the
+        // checkpoint sitting beside it — the table as a whole never had a single upstream set to
+        // filter by, which is why this checkpoint alone used to open with no filter at all.
+        const ruleNames = new Map<string, string>(
+          ((node.raw as { routes: RuleLike[] } | undefined)?.routes ?? []).map((r) => [r.id, r.name]),
+        );
+        for (const [ruleId, rowRect] of rects.ruleRows) {
+          // Rule rows are measured canvas-wide; under "All Worker Groups" that includes other
+          // groups' tables, so only this node's own rules get a checkpoint.
+          if (ruleId === END_ROUTE_ID ? !node.endRoute : !ruleNames.has(ruleId)) continue;
+          icons.push({
+            key: `cap1:${node.id}:${ruleId}`,
+            x: rect.x - DETOUR_BUFFER,
+            y: rowRect.y + rowRect.height / 2,
+            level: 1,
+            label: ruleId === END_ROUTE_ID ? 'endRoute' : (ruleNames.get(ruleId) ?? ruleId),
+            groupId,
+            nodeId: node.id,
+            kind: node.kind,
+            ruleId,
+          });
+        }
       }
       if (node.kind === 'pipeline' && hasOutgoing.has(node.id)) {
         icons.push({
@@ -697,6 +862,100 @@ export function FlowCanvas({
     return icons;
   }, [graph, rects]);
 
+  // "Unhealthy" shows whole flows: every component and rule on a path through a failing one, so a
+  // fault can be read end to end instead of as a card with its context filtered away.
+  /**
+   * Which Sources can still reach the end of the Routes table, per config.
+   *
+   * endRoute has no attribution of its own on this canvas: `routeRuleSourceIds` is only ever
+   * populated by Flow Explorer's builder, and `byRuleId` has no entry for it either, because Cribl
+   * reports no counter for "events no rule claimed". So filtering by a component left endRoute
+   * pinned to the Routes panel while every genuinely unrelated rule disappeared around it.
+   *
+   * Config can answer it exactly, and already does elsewhere: `configRoutePathsForSource` walks the
+   * table the way Cribl does and reports whether anything is left over for the fallthrough. A Source
+   * a `final` catch-all definitely claims contributes nothing here — which is why an org whose last
+   * rule is `filter: true, final: true` correctly yields an empty set, and endRoute drops out of any
+   * filtered view.
+   */
+  const endRouteSourceIds = useMemo(() => {
+    const byRoutesNode = new Map<string, Set<string>>();
+    for (const routesNode of graph.nodes) {
+      if (routesNode.kind !== 'routes') continue;
+      const rules = (routesNode.raw as { routes?: ConfigRule[] } | undefined)?.routes ?? [];
+      const reaching = new Set<string>();
+      for (const node of graph.nodes) {
+        if (node.kind !== 'source' || node.workerGroupId !== routesNode.workerGroupId) continue;
+        const raw = node.raw as { type?: string; id?: string; sendToRoutes?: boolean } | undefined;
+        // A QuickConnect Source bypasses the table altogether, so it can never reach its end.
+        if (!raw?.type || !raw?.id || raw.sendToRoutes === false) continue;
+        if (configRoutePathsForSource(rules, `${raw.type}:${raw.id}`).reachesEndRoute) reaching.add(node.id);
+      }
+      byRoutesNode.set(routesNode.id, reaching);
+    }
+    return byRoutesNode;
+  }, [graph]);
+
+  const unhealthyScope = useMemo(
+    () => (effectiveStatusFilter === 'unhealthy' ? computeUnhealthyFlowScope(graph, metrics, workerStatusByNodeId) : undefined),
+    [effectiveStatusFilter, graph, metrics, workerStatusByNodeId],
+  );
+
+  // Which components actually survived the lane filters — hoisted out of the render below so the
+  // totals can be computed from the same set the canvas draws, rather than from the whole graph.
+  const visibleLanes = useMemo(
+    () =>
+      lanes.map(({ lane, nodes: laneNodes }) => ({
+        lane,
+        laneNodes,
+        nodes: filterLaneNodes({
+          lane,
+          laneNodes,
+          metrics,
+          workerStatusByNodeId,
+          effectiveStatusFilter,
+          sourceCategory,
+          query: (laneControls[lane] ?? DEFAULT_LANE_CONTROL).search.trim().toLowerCase(),
+          activeLaneSourceSets,
+          activeLaneConfigSets,
+          topSourceIds,
+          unhealthyScope,
+        }),
+      })),
+    [
+      lanes,
+      metrics,
+      workerStatusByNodeId,
+      effectiveStatusFilter,
+      sourceCategory,
+      laneControls,
+      activeLaneSourceSets,
+      activeLaneConfigSets,
+      topSourceIds,
+      unhealthyScope,
+    ],
+  );
+
+  // The figures above the canvas: one component's own while it is hovered, everything visible
+  // otherwise. Only the kinds the unfocused total actually sums narrow it — see `narrowsSummary`,
+  // which also covers why a rule row was never a focus.
+  const canvasTotals: CanvasVolumeTotals = useMemo(() => {
+    const hovered = hoveredKey?.kind === 'node' ? nodeById.get(hoveredKey.id) : undefined;
+    const focusedNode = hovered && narrowsSummary(hovered.kind) ? hovered : undefined;
+    if (focusedNode) {
+      return { ...totalsFromNodes([focusedNode.id], metrics?.byNodeId, totalsUnit), scopeLabel: focusedNode.label };
+    }
+    return totalsFromEndpoints(
+      visibleLanes.flatMap((l) => l.nodes),
+      metrics?.byNodeId,
+      totalsUnit,
+    );
+  }, [hoveredKey, nodeById, metrics, visibleLanes, totalsUnit]);
+
+  useEffect(() => {
+    onTotalsChange?.(canvasTotals);
+  }, [canvasTotals, onTotalsChange]);
+
   const canvasHeight = Math.max(400, ...[...rects.nodes.values()].map((r) => r.y + r.height + 40));
 
   return (
@@ -716,42 +975,11 @@ export function FlowCanvas({
       </svg>
 
       <div className="flow-canvas-lanes" style={{ minHeight: canvasHeight }}>
-        {lanes.map(({ lane, nodes: laneNodes }) => {
+        {visibleLanes.map(({ lane, laneNodes, nodes }) => {
           const control = laneControls[lane] ?? DEFAULT_LANE_CONTROL;
           const query = control.search.trim().toLowerCase();
-          // Routes is a single node (the table itself) — its own search narrows the *rule rows*
-          // inside it (below), not the lane's node list, and it has no card-level `stats`/health of
-          // its own for the filter to evaluate, so it's exempt from both here, same as before.
-          const statusFiltered =
-            lane === 'routes'
-              ? laneNodes
-              : laneNodes.filter((n) =>
-                  matchesStatusFilter(
-                    n,
-                    metrics?.byNodeId.get(n.id),
-                    workerStatusByNodeId ? workerRowsForNode(n, workerStatusByNodeId) : undefined,
-                    effectiveStatusFilter,
-                  ),
-                );
-          const textFiltered =
-            lane === 'routes' || query === '' ? statusFiltered : statusFiltered.filter((n) => n.label.toLowerCase().includes(query));
-          // Cross-lane connectivity — narrows to whatever's actually attributable to every *other*
-          // active lane's own matches (this lane's own set is excluded so a node that already
-          // matched its own lane's text query is never accidentally hidden by its own contribution,
-          // e.g. a real-but-zero-attribution node that still matched by name). "Top N Active",
-          // unlike a per-lane search, applies to *every non-Routes* lane including Sources itself —
-          // it's a global "only these Sources exist" restriction, not one specific lane's own query
-          // that every other lane narrows against — so it's appended unconditionally here rather
-          // than excluded for its own lane the way `activeLaneSourceSets` entries are. Routes is the
-          // one deliberate exception, same as it already is for the ordinary status filter — see
-          // `routesOtherSets` below, which never includes `topSourceIds`.
-          const otherLaneSourceSets = [...activeLaneSourceSets.filter((e) => e.lane !== lane).map((e) => e.ids), ...(topSourceIds ? [topSourceIds] : [])];
-          const nodes =
-            lane === 'routes'
-              ? textFiltered
-              : textFiltered.filter((n) => connectivityOk(sourceIdsOfNode(n, metrics), otherLaneSourceSets));
           const setControl = (patch: Partial<LaneControlState>) => {
-            setLaneControls((prev) => ({ ...prev, [lane]: { ...(prev[lane] ?? DEFAULT_LANE_CONTROL), ...patch } }));
+            onLaneControlsChange((prev) => ({ ...prev, [lane]: { ...(prev[lane] ?? DEFAULT_LANE_CONTROL), ...patch } }));
             onFilterChange?.();
           };
 
@@ -764,7 +992,19 @@ export function FlowCanvas({
           // N Active" should behave the same way: it narrows every other lane, but never touches
           // the Routes card or its own rule rows. Lane *search* still narrows the rule rows, same
           // as before — only this one specific filter is exempted.
-          const routesOtherSets = lane === 'routes' ? activeLaneSourceSets.map((e) => e.ids) : [];
+          const routesRestrictions: LaneRestriction[] =
+            lane === 'routes'
+              ? [
+                  ...activeLaneSourceSets.map((e) => ({
+                    ids: e.ids,
+                    nodeIds: activeLaneConfigSets.find((c) => c.lane === e.lane)?.nodeIds,
+                    ruleIds: activeLaneConfigSets.find((c) => c.lane === e.lane)?.ruleIds,
+                  })),
+                  ...activeLaneConfigSets
+                    .filter((c) => !activeLaneSourceSets.some((s) => s.lane === c.lane))
+                    .map((c) => ({ ids: new Set<string>(), nodeIds: c.nodeIds, ruleIds: c.ruleIds })),
+                ]
+              : [];
           const textMatchedRuleIds: Set<string> | undefined =
             lane === 'routes' && query !== '' && routeTable
               ? new Set([
@@ -778,12 +1018,23 @@ export function FlowCanvas({
           // "unrouted" events) — treated permissively, same "don't hide when genuinely unknown"
           // reasoning already established for it elsewhere, rather than hidden as if it had none.
           const visibleRuleIds: Set<string> | undefined =
-            lane === 'routes' && (textMatchedRuleIds !== undefined || routesOtherSets.length > 0) && routeTable
+            lane === 'routes' &&
+            (textMatchedRuleIds !== undefined || routesRestrictions.length > 0 || unhealthyScope !== undefined) &&
+            routeTable
               ? new Set(
                   [...routeTable.routes.map((r) => r.id), ...(routesNode?.endRoute ? [END_ROUTE_ID] : [])].filter((id) => {
                     if (textMatchedRuleIds && !textMatchedRuleIds.has(id)) return false;
-                    if (id === END_ROUTE_ID) return true;
-                    return connectivityOk(sourceIdsOfRule(id, metrics), routesOtherSets);
+                    // Under "Unhealthy", only the rules actually dispatching the affected flows —
+                    // the rest of the table is not part of what the reader is being shown.
+                    if (unhealthyScope && !unhealthyScope.ruleIds.has(id)) return false;
+                    // endRoute is filtered on the Sources config says can still reach it — see
+                    // `endRouteSourceIds`. It used to be kept unconditionally, so it stayed on screen
+                    // while every unrelated rule around it was filtered away.
+                    if (id === END_ROUTE_ID) {
+                      const reaching = routesNode ? (endRouteSourceIds.get(routesNode.id) ?? new Set<string>()) : new Set<string>();
+                      return passesRestrictions({ sourceIds: reaching, ruleId: id }, routesRestrictions);
+                    }
+                    return passesRestrictions({ sourceIds: sourceIdsOfRule(id, metrics), ruleId: id }, routesRestrictions);
                   }),
                 )
               : undefined;
@@ -793,18 +1044,18 @@ export function FlowCanvas({
           // every card/edge already uses, just keyed per rule instead of per node (a rule row has
           // no `GraphNode` of its own to run `nodeHighlightState` against).
           const ruleHighlightStates: Map<string, 'highlighted' | 'dimmed'> | undefined =
-            lane === 'routes' && hoveredSourceIds && routeTable
-              ? new Map(routeTable.routes.map((r) => [r.id, intersects(sourceIdsOfRule(r.id, metrics), hoveredSourceIds) ? 'highlighted' : 'dimmed'] as const))
-              : undefined;
+            lane === 'routes' && hoverConfigTrace && routeTable
+              ? new Map(routeTable.routes.map((r) => [r.id, hoverConfigTrace.ruleIds.has(r.id) ? 'highlighted' : 'dimmed'] as const))
+              : lane === 'routes' && hoveredSourceIds && routeTable
+                ? new Map(routeTable.routes.map((r) => [r.id, intersects(sourceIdsOfRule(r.id, metrics), hoveredSourceIds) ? 'highlighted' : 'dimmed'] as const))
+                : undefined;
 
-          // Each rule's own real status, as a colored left edge — 'success' (green) once it has
-          // real, currently-observed traffic of its own (`metrics.byRuleId`, the same data its own
-          // Sources table reads), 'default' (plain neutral) otherwise — matching the real Signal
-          // Path page's own established per-rule status convention (`route-rule-row--*`, already
-          // defined in the shared, read-only-reused `NodeCard.css`, just never applied here before).
-          const ruleHealthStates: Map<string, 'success' | 'default'> | undefined =
-            lane === 'routes' && routeTable
-              ? new Map(routeTable.routes.map((r) => [r.id, hasVolume(metrics?.byRuleId.get(r.id)) ? 'success' : 'default'] as const))
+          // Each rule's own status, endRoute included — green carrying events, blue not, grey when
+          // disabled or unreachable. Never the colour of what it dispatches to: that belongs on the
+          // component actually having the problem. See `deriveRouteStatus`.
+          const ruleHealthStates: Map<string, HealthStatus> | undefined =
+            lane === 'routes' && routesNode
+              ? deriveRouteRuleStatuses(routesNode, metrics, (id) => graph.nodes.some((n) => n.id === id))
               : undefined;
 
           return (
@@ -871,11 +1122,17 @@ export function FlowCanvas({
                     onSelect={onSelectNode}
                     onSelectRule={onSelectRule}
                     stats={metrics?.byNodeId.get(node.id)}
+                    pinned={pinnedIds?.has(node.id) ?? false}
+                    onTogglePin={onTogglePin && node.kind !== 'routes' ? () => onTogglePin(node.id) : undefined}
                     functionErrors={functionErrorsByNodeId?.get(node.id)}
                     visibleRuleIds={visibleRuleIds}
                     workerRows={workerStatusByNodeId ? workerRowsForNode(node, workerStatusByNodeId) : undefined}
                     product={groupProductById?.get(node.workerGroupId)}
-                    highlightState={nodeHighlightState(node, hoveredSourceIds, metrics)}
+                    highlightState={
+                      hoverConfigTrace
+                        ? configTraceHighlightState(node, hoverConfigTrace, graph)
+                        : nodeHighlightState(node, hoveredSourceIds, metrics)
+                    }
                     ruleHighlightStates={ruleHighlightStates}
                     ruleHealthStates={ruleHealthStates}
                     chainGroupName={node.chainsToGroupId ? groupNameById?.get(node.chainsToGroupId) : undefined}
@@ -903,7 +1160,9 @@ export function FlowCanvas({
           x={icon.x}
           y={icon.y}
           level={icon.level}
-          onClick={(level) => onCapture({ level, label: icon.label, groupId: icon.groupId, nodeId: icon.nodeId, kind: icon.kind })}
+          onClick={(level) =>
+            onCapture({ level, label: icon.label, groupId: icon.groupId, nodeId: icon.nodeId, kind: icon.kind, ruleId: icon.ruleId })
+          }
         />
       ))}
     </div>

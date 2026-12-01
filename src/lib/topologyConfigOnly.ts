@@ -1,7 +1,10 @@
 import type { RawTopologyBundle, RawOutput, RawPipeline } from '../api/topology';
+import type { ArrivalHistory } from '../api/metrics';
 import type { FlowGraph, GraphEdge, GraphNode } from './types';
 import { criblConfigPath } from './criblLinks';
 import { resolveChainTarget } from './crossDeploymentChain';
+import { assessCadence } from './sourceCadence';
+import { countedFailureTier, markWiredNodes } from './componentStatus';
 
 /**
  * Signal Path's own graph builder — deliberately separate from `buildFlowGraph` in `lib/topology.ts`,
@@ -46,8 +49,22 @@ export function findChainTarget(pipeline: RawPipeline): string | undefined {
   return typeof target === 'string' && target.length > 0 ? target : undefined;
 }
 
+/** Mirrors `metricsKey` in `lib/topology.ts` — the `${type}:${id}` shape Cribl's own metrics use
+ *  for the `input` dimension. Kept as an independent copy for the same reason `resolveOutputId` and
+ *  `findChainTarget` above are: this file deliberately never imports from that module. */
+function metricsKey(type: string, id: string): string {
+  return `${type}:${id}`;
+}
+
 let seq = 0;
-function makeEdge(fromId: string, toId: string, kind: GraphEdge['kind'], routeId?: string, disabled?: boolean): GraphEdge {
+function makeEdge(
+  fromId: string,
+  toId: string,
+  kind: GraphEdge['kind'],
+  routeId?: string,
+  disabled?: boolean,
+  quickConnectSourceId?: string,
+): GraphEdge {
   seq += 1;
   return {
     id: `${fromId}=>${toId}=>${kind}#${seq}`,
@@ -57,13 +74,24 @@ function makeEdge(fromId: string, toId: string, kind: GraphEdge['kind'], routeId
     health: 'good',
     metricValue: 0,
     routeIds: routeId ? [routeId] : undefined,
+    quickConnectSourceIds: quickConnectSourceId ? [quickConnectSourceId] : undefined,
     disabled,
   };
 }
 
-export function buildConfigOnlyGraph(bundle: RawTopologyBundle, workerGroupByHostname: ReadonlyMap<string, string> = new Map()): FlowGraph {
+export function buildConfigOnlyGraph(
+  bundle: RawTopologyBundle,
+  workerGroupByHostname: ReadonlyMap<string, string> = new Map(),
+  /** Per-Source arrival history over the retained metrics window (`fetchArrivalHistory`). Optional:
+   *  without it Sources simply carry no `cadence`, and idle/overdue detection is inert — exactly
+   *  the behaviour this page had before cadence existed. Note this graph deliberately carries no
+   *  volume of its own (see this file's own header comment); cadence is the one exception, because
+   *  it isn't a volume figure but a *fact about a Source's schedule*, and `NodeCard` needs it at
+   *  render time to tell "quiet because it isn't due" apart from "quiet because it's broken". */
+  arrivalHistory?: ArrivalHistory,
+): FlowGraph {
   seq = 0;
-  const { groupId, routeTables, pipelines, inputs, outputs } = bundle;
+  const { groupId, routeTables, pipelines, inputs, outputs, collectorHealth } = bundle;
   const outputsById = new Map(outputs.map((o) => [o.id, o]));
   const pipelinesById = new Map(pipelines.map((p) => [p.id, p]));
   const nodes = new Map<string, GraphNode>();
@@ -129,7 +157,21 @@ export function buildConfigOnlyGraph(bundle: RawTopologyBundle, workerGroupByHos
       disabled: input.disabled,
       refType: input.type,
       raw: input,
-      configPath: criblConfigPath(groupId, 'source', input.id, input.type),
+      // A Collector's failure evidence is its run records — *not* its cadence. Under the agreed
+      // model a Collector that silently stopped being run has attempted nothing and so failed
+      // nothing: it is idle, not failed. Only runs that actually happened and went wrong count.
+      failureTier:
+        input.type === 'collection'
+          ? (() => {
+              const h = collectorHealth.get(input.id);
+              return h ? countedFailureTier(h.runsFailed, h.runCount) : 'unknown';
+            })()
+          : undefined,
+      failureSummary: input.type === 'collection' ? collectorHealth.get(input.id)?.lastFailureSummary : undefined,
+      cadence: arrivalHistory
+        ? assessCadence(input, arrivalHistory.arrivalsByKey[metricsKey(input.type, input.id)], arrivalHistory)
+        : undefined,
+      configPath: criblConfigPath(groupId, 'source', input.id, input.type, input.collectorType),
     });
 
     const quickConnections = input.connections ?? [];
@@ -141,10 +183,12 @@ export function buildConfigOnlyGraph(bundle: RawTopologyBundle, workerGroupByHos
           const pipeId = ensurePipelineNode(conn.pipeline, 'pipeline');
           const chainEndPid = resolveChainEndPipeId(conn.pipeline);
           const chainEndPipeId = chainEndPid === conn.pipeline ? pipeId : ensurePipelineNode(chainEndPid, 'pipeline');
-          edges.push(makeEdge(sourceId, pipeId, 'flow'));
-          edges.push(makeEdge(chainEndPipeId, destId, 'flow'));
+          // Both hops are tagged with the Source that owns this leg, so a trace crossing a shared
+          // Pipeline can tell which leg it is on — see `GraphEdge.quickConnectSourceIds`.
+          edges.push(makeEdge(sourceId, pipeId, 'flow', undefined, undefined, sourceId));
+          edges.push(makeEdge(chainEndPipeId, destId, 'flow', undefined, undefined, sourceId));
         } else {
-          edges.push(makeEdge(sourceId, destId, 'flow'));
+          edges.push(makeEdge(sourceId, destId, 'flow', undefined, undefined, sourceId));
         }
       }
       continue; // QuickConnect Sources bypass Routes entirely.
@@ -289,5 +333,10 @@ export function buildConfigOnlyGraph(bundle: RawTopologyBundle, workerGroupByHos
     existing.disabled = existing.disabled && edge.disabled;
   }
 
-  return { workerGroupId: groupId, nodes: [...nodes.values()], edges: [...individual, ...merged.values()], flowSummaries: [], generatedAt: Date.now() };
+  const allNodes = [...nodes.values()];
+  const allEdges = [...individual, ...merged.values()];
+  // Wiring comes from the edges this builder actually produced, so a card with nothing attached is
+  // marked inert and the canvas shows exactly why. See `markWiredNodes`.
+  markWiredNodes(allNodes, allEdges);
+  return { workerGroupId: groupId, nodes: allNodes, edges: allEdges, flowSummaries: [], generatedAt: Date.now() };
 }

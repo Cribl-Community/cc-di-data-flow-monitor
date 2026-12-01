@@ -1,0 +1,57 @@
+/* The IN/OUT/Reduction summary tiles, shared by Flow Explorer and both Signal Path canvases.
+   Moved out of `FlowExplorerTable.css` when Signal Path grew the same summary — one set of rules, so
+   the two pages cannot drift into looking like different things. */
+
+.volume-chicklets {
+  display: flex;
+  align-items: stretch;
+  /* Tighter than the control row's own `gap` on purpose: these four read as one grouped summary,
+     and the pixels bought here are what lets the group share a line with the filters. */
+  gap: token('spacing.xs');
+}
+
+/* `min-width` rather than a fixed width, since these moved into the control row: a fixed 128px put
+   the group at 524px, which is wider than the space left beside the filters on any realistic screen,
+   so the summary wrapped to a second line and gave back the vertical space the move was meant to
+   reclaim. The floor still keeps short tiles ("Flows"/"3") from collapsing next to long ones, so the
+   row still reads as one set of tiles rather than four differently-shaped ones. */
+.volume-chicklet {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  min-width: 74px;
+  padding: token('spacing.xs') 6px;
+  border: token('border.default');
+  border-radius: token('radius.md');
+  background: token('color.background.panel.solid');
+  text-align: center;
+}
+
+.volume-chicklet-label {
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.volume-chicklet-mono {
+  font-family: token('core.fontFamily.mono') !important;
+  font-variant-numeric: tabular-nums;
+}
+
+/* The one tile that can hold a name. Fixed, so a focused component's id cannot widen it (and with
+   it the whole right end of the control row) as the pointer moves between components — the name
+   ellipsizes instead. Wide enough for its own longest label, "Components". */
+.volume-chicklet--count {
+  width: 92px;
+  min-width: 92px;
+}
+
+/* A focused component's name in place of a count — clipped rather than wrapped, so one long id
+   cannot make this tile taller than its neighbours. */
+.volume-chicklet-scope {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

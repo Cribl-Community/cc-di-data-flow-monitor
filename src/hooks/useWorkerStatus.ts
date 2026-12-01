@@ -46,12 +46,12 @@ export function workerRowsForNode(node: GraphNode, byNodeId: Map<string, WorkerS
  *  escalation on top of a separate volume-based health) — a Source/Destination card here has no
  *  other health concept at all to layer onto, so this *is* the whole story. */
 export function healthFromWorkerRows(rows: WorkerStatusRow[] | undefined): HealthStatus {
-  if (!rows || rows.length === 0) return 'nodata';
+  if (!rows || rows.length === 0) return 'inert';
   const redCount = rows.filter((r) => r.health === 'Red').length;
-  if (redCount === rows.length) return 'blocked';
+  if (redCount === rows.length) return 'failed';
   if (redCount > 0 || rows.some((r) => r.health === 'Yellow')) return 'degraded';
   if (rows.some((r) => r.health === 'Green')) return 'good';
-  return 'nodata';
+  return 'inert';
 }
 
 /** The single worst-off real worker row — `Red` preferred over `Yellow`, matching

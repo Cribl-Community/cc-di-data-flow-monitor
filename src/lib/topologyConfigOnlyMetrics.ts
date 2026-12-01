@@ -1,4 +1,12 @@
-import { fetchEndpointVolumeTotals, fetchLastIngestTimes, fetchPipelineVolumeTotals, fetchRouteSourceBreakdown, fetchRouteVolumeTotals } from '../api/metrics';
+import {
+  fetchEndpointVolumeTotals,
+  fetchLastIngestTimes,
+  fetchPipelineVolumeTotals,
+  fetchRouteSourceAttribution,
+  fetchRouteSourceBreakdown,
+  fetchRouteVolumeTotals,
+} from '../api/metrics';
+import { canonicalizeBreakdown } from './metricsKeys';
 import type { RawOutput, RawTopologyBundle } from '../api/topology';
 import type { WorkerStatusRow } from '../api/workers';
 import { isDestinationStuck } from './blockedOutput';
@@ -71,13 +79,26 @@ function filterByEffectiveKeys(record: Record<string, number>, effectiveKeys: Se
   return out;
 }
 
-/** A component's own real, observed reduction ratio — 0 (not 1) when its own "in" is unknown or
- *  zero, so an unmeasured component never silently claims a fabricated 1:1 pass-through. Since the
- *  ratio only ever multiplies an already-zero chained-in value in that same case, the choice of
- *  0 vs. 1 has no numeric effect there — 0 is kept only for consistency with this file's own prior
- *  convention. */
+/**
+ * A component's own observed reduction ratio, or a 1:1 pass-through when Cribl reports nothing for
+ * it at all.
+ *
+ * The old comment here claimed the unmeasured case "has no numeric effect, since the ratio only
+ * multiplies an already-zero chained-in value". That was wrong, and it produced a real
+ * cross-view contradiction: this ratio multiplies the *Source's own real inbound volume* at the
+ * Pre-Processing stage, so a Pipeline Cribl reports no `pipe.*` for — which is Cribl's usual
+ * behaviour for Pre-Processing Pipelines, confirmed live — zeroed live traffic. The stage then read
+ * "events in, none out" and painted red, and the zero propagated down the rest of the chain, while
+ * Flow Explorer (which has always treated an unmeasured Pipeline as a pass-through) showed the same
+ * components green.
+ *
+ * Unmeasured and measured-at-zero are different facts and are now distinguished: no series at all
+ * means the stage can't be judged, so events pass through it unchanged; a real `in > 0, out == 0`
+ * still yields 0, which is what keeps a genuinely blocked Pipeline red.
+ */
 function ratioOf(totals: { in?: number; out?: number } | undefined): number {
-  return totals?.in ? (totals.out ?? 0) / totals.in : 0;
+  if (!totals?.in) return 1;
+  return (totals.out ?? 0) / totals.in;
 }
 
 interface SourceShare {
@@ -145,6 +166,13 @@ export interface SignalPathMetrics {
   /** Keyed by real Route rule id (a rule row is its own component — see the connection-drawing
    *  rule this page already follows — but rows aren't `GraphNode`s of their own). */
   byRuleId: Map<string, ComponentStats>;
+  /**
+   * Keyed by Routes node id (`routes:<tableId>`): events from Sources that reached this table and
+   * that no enabled `final` rule claimed, so they fell through to endRoute. Cribl has no counter for
+   * the fallthrough itself; this is positive evidence built from the per-rule breakdown instead,
+   * and only drives endRoute's green/blue — see `computeFallthroughEvents`.
+   */
+  fallthroughEventsByRoutesId?: Map<string, number>;
 }
 
 /** Builds one component's own per-source table, events only. `componentTotals` (already-computed
@@ -225,7 +253,18 @@ export async function fetchConfigOnlyMetrics(
   bundle: RawTopologyBundle,
   graph: FlowGraph,
 ): Promise<SignalPathMetrics> {
-  const [sourceEvents, sourceBytes, destEvents, destBytes, routeEvents, pipeEvents, breakdownEvents, breakdownBytes, lastIngest] = await Promise.all([
+  const [
+    sourceEvents,
+    sourceBytes,
+    destEvents,
+    destBytes,
+    routeEvents,
+    pipeEvents,
+    breakdownEventsRaw,
+    breakdownBytesRaw,
+    attributionRaw,
+    lastIngest,
+  ] = await Promise.all([
     fetchEndpointVolumeTotals({ groupId, splitBy: 'input', unit: 'events', earliest, latest }),
     fetchEndpointVolumeTotals({ groupId, splitBy: 'input', unit: 'bytes', earliest, latest }),
     fetchEndpointVolumeTotals({ groupId, splitBy: 'output', unit: 'events', earliest, latest }),
@@ -234,12 +273,23 @@ export async function fetchConfigOnlyMetrics(
     fetchPipelineVolumeTotals({ groupId, earliest, latest }),
     fetchRouteSourceBreakdown({ groupId, unit: 'events', earliest, latest }),
     fetchRouteSourceBreakdown({ groupId, unit: 'bytes', earliest, latest }),
+    // Attribution over the widest retained window, independent of the selected range — the same
+    // separation Flow Explorer's builder makes, so the two agree on wiring at every time range.
+    fetchRouteSourceAttribution({ groupId }).catch(() => undefined),
     fetchLastIngestTimes({ groupId, earliest, latest }),
   ]);
 
   const outputsById = new Map<string, RawOutput>(bundle.outputs.map((o) => [o.id, o]));
   const inputIdByMetricsKey = new Map(bundle.inputs.map((i) => [metricsKey(i.type, i.id), i.id]));
   const inputByMetricsKey = new Map(bundle.inputs.map((i) => [metricsKey(i.type, i.id), i]));
+  // Same canonicalisation the other builder applies, on this file's own copy of the breakdown —
+  // see `metricsKeys.ts`. Both views resolve a Source the same way or they disagree about wiring.
+  const knownInputKeys = new Set(inputIdByMetricsKey.keys());
+  const breakdownEvents = canonicalizeBreakdown(breakdownEventsRaw, knownInputKeys);
+  const breakdownBytes = canonicalizeBreakdown(breakdownBytesRaw, knownInputKeys);
+  // Keys only — which Sources feed which rules. Falls back to the selected-window breakdown if the
+  // wide query failed, which is exactly the behaviour this replaced.
+  const attribution = canonicalizeBreakdown(attributionRaw ?? breakdownEventsRaw, knownInputKeys);
   const pipelinesById = new Map(bundle.pipelines.map((p) => [p.id, p]));
 
   const byNodeId = new Map<string, ComponentStats>();
@@ -267,7 +317,9 @@ export async function fetchConfigOnlyMetrics(
   for (const table of bundle.routeTables) {
     claimedSourceKeys.clear();
     for (const rule of table.routes) {
-      const rawKeys = Object.keys(breakdownEvents[rule.id] ?? {});
+      // Wide-window attribution, not the selected range: a Source quiet for the last 15 minutes is
+      // still wired to this rule, and its place in the FINAL cascade must not depend on the top bar.
+      const rawKeys = Object.keys(attribution[rule.id] ?? {});
       const effectiveKeys = rule.disabled ? new Set<string>() : new Set(rawKeys.filter((k) => !claimedSourceKeys.has(k)));
       effectiveKeysByRule.set(rule.id, effectiveKeys);
       if (!rule.disabled && rule.final) for (const k of effectiveKeys) claimedSourceKeys.add(k);
@@ -405,14 +457,8 @@ export async function fetchConfigOnlyMetrics(
       const nodeId = `pipeline:${target}`;
       if (!graph.nodes.some((n) => n.id === nodeId)) break;
       const ratio = ratioOf(pipeEvents[target]);
-      const inTotal = sum(currentOut);
-      const outTotal = inTotal * ratio;
-      byNodeId.set(nodeId, {
-        inEvents: inTotal,
-        outEvents: outTotal,
-        errEvents: pipeEvents[target]?.err,
-        sources: shareRowsEvents(currentOut, inputIdByMetricsKey, lastIngest, { inEvents: inTotal, outEvents: outTotal }),
-      });
+      // Contributed, never assigned — this chain is one of the target's feeders, not its only one.
+      addToPipeline(target, currentOut);
       const nextOut: Record<string, number> = {};
       for (const [k, v] of Object.entries(currentOut)) nextOut[k] = v * ratio;
       currentPid = target;
@@ -440,6 +486,29 @@ export async function fetchConfigOnlyMetrics(
     return path;
   }
 
+  /**
+   * Every per-source contribution a Pipeline receives, from *all* of its feeders, accumulated
+   * before any of it becomes card stats.
+   *
+   * A Pipeline can be fed two ways at once: directly by a Route rule dispatching to it, and
+   * indirectly by another Pipeline chaining into it. Both used to write the node's stats with
+   * `byNodeId.set`, so whichever ran second silently replaced the first — and Map order here is
+   * route order, which made it purely positional. Measured live: rule 3 (`apache_2`) gave
+   * `passthru` its real attribution, then rule 5's `splunk_sample_2 -> passthru` chain overwrote it
+   * with weblog alone, so the card showed one Source at 100%, the second path vanished from the
+   * canvas, and hovering apache_error lit `main` but never `passthru`. `main -> splunk_sample` was
+   * being clobbered the same way.
+   *
+   * Materialising once, after every feeder has contributed, makes this independent of the order
+   * rules happen to be written in.
+   */
+  const evAggByPid = new Map<string, Record<string, number>>();
+  const addToPipeline = (pid: string, record: Record<string, number>) => {
+    const acc = evAggByPid.get(pid) ?? {};
+    for (const [k, v] of Object.entries(record)) acc[k] = (acc[k] ?? 0) + v;
+    evAggByPid.set(pid, acc);
+  };
+
   const pipelineToRules = new Map<string, { id: string }[]>();
   for (const table of bundle.routeTables) {
     for (const rule of table.routes) {
@@ -460,29 +529,38 @@ export async function fetchConfigOnlyMetrics(
     const ratio = ratioOf(pipeEvents[pid]);
     const evAgg: Record<string, number> = {};
     for (const rule of rules) {
-      const effectiveKeys = effectiveKeysByRule.get(rule.id);
-      for (const key of Object.keys(breakdownEvents[rule.id] ?? {})) {
-        // A source already claimed by an earlier enabled `final` rule never structurally reaches
-        // this rule at all — its own upstream value shouldn't propagate into this Pipeline for a
-        // rule it can't actually dispatch through.
-        if (effectiveKeys && !effectiveKeys.has(key)) continue;
+      // `effectiveKeys` is already the wide-window set with the FINAL cascade applied — a source
+      // claimed by an earlier enabled `final` rule never structurally reaches this one, and is
+      // therefore already absent rather than needing to be filtered out here.
+      const effectiveKeys = effectiveKeysByRule.get(rule.id) ?? new Set<string>();
+      for (const key of effectiveKeys) {
         // Full upstream value at every path this source reaches — genuine non-final duplication,
         // per explicit direction, not a proportional split.
         evAgg[key] = (evAgg[key] ?? 0) + upstreamOutFor(key);
       }
     }
-    const inTotal = sum(evAgg);
+    // Contributed, not assigned — a chain into this same Pipeline is another feeder, and the card
+    // is written once from the total further below.
+    addToPipeline(pid, evAgg);
+    const outRecord: Record<string, number> = {};
+    for (const [k, v] of Object.entries(evAgg)) outRecord[k] = v * ratio;
+    pipelineOutByPid.set(pid, outRecord);
+    downstreamOutByPid.set(pid, propagateChain(pid, outRecord).finalOut);
+  }
+
+  // Both feeders have contributed; turn the accumulated per-source records into the cards.
+  for (const [pid, record] of evAggByPid) {
+    const nodeId = `pipeline:${pid}`;
+    if (!graph.nodes.some((n) => n.id === nodeId)) continue;
+    const ratio = ratioOf(pipeEvents[pid]);
+    const inTotal = sum(record);
     const outTotal = inTotal * ratio;
     byNodeId.set(nodeId, {
       inEvents: inTotal,
       outEvents: outTotal,
       errEvents: pipeEvents[pid]?.err,
-      sources: shareRowsEvents(evAgg, inputIdByMetricsKey, lastIngest, { inEvents: inTotal, outEvents: outTotal }),
+      sources: shareRowsEvents(record, inputIdByMetricsKey, lastIngest, { inEvents: inTotal, outEvents: outTotal }),
     });
-    const outRecord: Record<string, number> = {};
-    for (const [k, v] of Object.entries(evAgg)) outRecord[k] = v * ratio;
-    pipelineOutByPid.set(pid, outRecord);
-    downstreamOutByPid.set(pid, propagateChain(pid, outRecord).finalOut);
   }
 
   const postPipelineToRules = new Map<string, { id: string; pipeline: string }[]>();
@@ -503,9 +581,8 @@ export async function fetchConfigOnlyMetrics(
     const evAgg: Record<string, number> = {};
     for (const rule of rules) {
       const mainOut = downstreamOutByPid.get(rule.pipeline) ?? {};
-      const effectiveKeys = effectiveKeysByRule.get(rule.id);
-      for (const key of Object.keys(breakdownEvents[rule.id] ?? {})) {
-        if (effectiveKeys && !effectiveKeys.has(key)) continue;
+      const effectiveKeys = effectiveKeysByRule.get(rule.id) ?? new Set<string>();
+      for (const key of effectiveKeys) {
         evAgg[key] = (evAgg[key] ?? 0) + (key in mainOut ? mainOut[key] : upstreamOutFor(key));
       }
     }
@@ -533,17 +610,63 @@ export async function fetchConfigOnlyMetrics(
     if (!destAgg.has(id)) destAgg.set(id, { events: {}, bytes: {}, pipelines: new Map() });
     return destAgg.get(id)!;
   };
+  /**
+   * What the upstream stage handed each Destination (or Output Router), by output id — its IN.
+   *
+   * The same per-source chain values the Sources table below is built from, with two guards that
+   * table doesn't need, because this number feeds a colour: `in > 0 && out == 0` turns a card red,
+   * and a phantom IN would raise a false alarm. A rule only contributes if Cribl measured it sending
+   * something (`route.out_events > 0`), and only for Sources it actually matched (a nonzero
+   * breakdown value). Without the first, a shared Pipeline's aggregate ratio would credit a rule
+   * whose own events it dropped entirely; without the second, a zero-valued breakdown key would
+   * credit the Source's whole volume to a rule that matched none of it.
+   */
+  const destInByOutputId = new Map<string, number>();
+  /** The byte counterpart, for the Output Router correction below — see `topology.ts`'s own router
+   *  block. Without it a router had no byte figure at all and its card rendered no bytes line. */
+  const destInBytesByOutputId = new Map<string, number>();
+  /**
+   * Which (Destination, upstream Pipeline, Source) combinations have already been counted.
+   *
+   * `upstream` below is a *per-Pipeline* record, not a per-rule one, so adding it once per rule
+   * counts the same delivery again for every rule that shares that Pipeline hop. A Destination with
+   * a Post-Processing Pipeline is the sharpest case: every rule reaching it resolves to the same
+   * post-processing record, which already aggregates all of them. Measured live with two routes
+   * (`apache_err_route` via `main`, `apache_2` via `passthru`) feeding one Destination through one
+   * Post-Processing Pipeline: the card read IN 17.8K, exactly twice the 8,912 that pipeline emitted.
+   *
+   * Keying on the upstream Pipeline is what keeps the honest case working: two rules delivering
+   * through *different* Pipelines to a Destination with no Post-Processing hop hold two genuinely
+   * distinct records, so both still count.
+   */
+  const countedDestContribution = new Set<string>();
   for (const table of bundle.routeTables) {
     for (const rule of table.routes) {
       const resolved = resolveOutputId(outputsById, rule.output);
       const target = outputsById.get(resolved);
       const agg = ensureDestAgg(resolved);
+      const upstreamPid = target?.pipeline ?? rule.pipeline;
       const upstream = target?.pipeline ? (postPipelineOutByPid.get(target.pipeline) ?? {}) : (downstreamOutByPid.get(rule.pipeline) ?? {});
-      const effectiveKeys = effectiveKeysByRule.get(rule.id);
-      const keys = Object.keys(breakdownEvents[rule.id] ?? {}).filter((k) => !effectiveKeys || effectiveKeys.has(k));
-      const byteKeys = Object.keys(breakdownBytes[rule.id] ?? {}).filter((k) => !effectiveKeys || effectiveKeys.has(k));
+      // Both key sets come from attribution now, so a Destination keeps its Source rows through a
+      // quiet window and reports an honest zero for it. The volume lookups below return nothing for
+      // a key the selected window has no data for, which is the correct answer for that window.
+      const effectiveKeys = effectiveKeysByRule.get(rule.id) ?? new Set<string>();
+      const keys = [...effectiveKeys];
+      const byteKeys = keys;
+      const ruleSentSomething = (routeEvents[rule.id]?.out ?? 0) > 0;
       for (const key of keys) {
-        agg.events[key] = (agg.events[key] ?? 0) + (key in upstream ? upstream[key] : upstreamOutFor(key));
+        const value = key in upstream ? upstream[key] : upstreamOutFor(key);
+        // One contribution per (Destination, upstream Pipeline, Source) — see
+        // `countedDestContribution`. The pipeline attribution below is still recorded for every
+        // rule, since which Pipelines a Source travelled through is a set, not a sum.
+        const dedupeKey = `${resolved}|${upstreamPid}|${key}`;
+        if (countedDestContribution.has(dedupeKey)) continue;
+        countedDestContribution.add(dedupeKey);
+        agg.events[key] = (agg.events[key] ?? 0) + value;
+        if (ruleSentSomething && (breakdownEvents[rule.id]?.[key] ?? 0) > 0) {
+          destInByOutputId.set(resolved, (destInByOutputId.get(resolved) ?? 0) + value);
+          destInBytesByOutputId.set(resolved, (destInBytesByOutputId.get(resolved) ?? 0) + (breakdownBytes[rule.id]?.[key] ?? 0));
+        }
       }
       for (const key of byteKeys) agg.bytes[key] = (agg.bytes[key] ?? 0) + (breakdownBytes[rule.id]?.[key] ?? 0);
       // The full real chain, not just `rule.pipeline`'s own first hop — a source whose traffic
@@ -561,6 +684,9 @@ export async function fetchConfigOnlyMetrics(
       const key = metricsKey(input.type, input.id);
       agg.events[key] = (agg.events[key] ?? 0) + (sourceEvents[key]?.in ?? 0);
       agg.bytes[key] = (agg.bytes[key] ?? 0) + (sourceBytes[key]?.in ?? 0);
+      // No rule in between: what the Source received is what it hands this Destination.
+      destInByOutputId.set(resolved, (destInByOutputId.get(resolved) ?? 0) + (sourceEvents[key]?.in ?? 0));
+      destInBytesByOutputId.set(resolved, (destInBytesByOutputId.get(resolved) ?? 0) + (sourceBytes[key]?.in ?? 0));
       if (conn.pipeline) {
         if (!agg.pipelines.has(key)) agg.pipelines.set(key, new Set());
         agg.pipelines.get(key)!.add(conn.pipeline);
@@ -572,6 +698,75 @@ export async function fetchConfigOnlyMetrics(
     const existing = byNodeId.get(nodeId);
     if (!existing) continue;
     existing.sources = shareRowsDestination(agg.events, agg.bytes, inputIdByMetricsKey, lastIngest, agg.pipelines);
+  }
+
+  // --- Destination / Output Router IN: what the upstream stage handed it, not a copy of its own
+  //     OUT. A copied IN made `in > 0 && out == 0` impossible for a Destination on this canvas —
+  //     both sides fell to zero together — so one that stopped delivering read blue. Floored at its
+  //     own measured OUT, because some of what a Destination delivers arrives by paths no rule
+  //     accounts for: endRoute fallthrough, and a Destination reached only through an Output
+  //     Router's internal fan-out. It cannot have delivered more than it received, so the floor is
+  //     always honest, and it only ever raises IN — never enough to hide a real zero OUT. ---
+  for (const node of graph.nodes) {
+    if (node.kind !== 'destination') continue;
+    const stats = byNodeId.get(node.id);
+    if (!stats || stats.outEvents === undefined) continue;
+    const upstream = destInByOutputId.get(node.id.slice('destination:'.length)) ?? 0;
+    stats.inEvents = Math.max(upstream, stats.outEvents);
+  }
+  for (const node of graph.nodes) {
+    if (node.kind !== 'outputRouter' || !node.routerRuleIds) continue;
+    const stats = byNodeId.get(node.id);
+    if (!stats) continue;
+    /**
+     * A router is a dispatcher, not an endpoint — the same correction `topology.ts` applies, so the
+     * two views report the same figure for the same hop. Rolling up its targets' whole counters
+     * counted traffic reaching those Destinations by other paths: on the test org the router read
+     * 126K where only 90K ever traversed it, which is exactly what Flow Explorer's row already said.
+     *
+     * Applied only where rules actually attributed traffic to the router. Without that evidence it
+     * is unmeasured, not empty, and keeps its rollup.
+     */
+    const routerId = node.id.slice('destination:'.length);
+    const targetsIn = node.routerRuleIds.reduce((sum, id) => sum + (byNodeId.get(`destination:${id}`)?.inEvents ?? 0), 0);
+    const targetsOut = node.routerRuleIds.reduce((sum, id) => sum + (byNodeId.get(`destination:${id}`)?.outEvents ?? 0), 0);
+    const targetsOutBytes = node.routerRuleIds.reduce((sum, id) => sum + (byNodeId.get(`destination:${id}`)?.outBytes ?? 0), 0);
+    const upstream = destInByOutputId.get(routerId) ?? 0;
+    const upstreamBytes = destInBytesByOutputId.get(routerId) ?? 0;
+    if (upstream > 0 || upstreamBytes > 0) {
+      stats.inEvents = upstream;
+      stats.inBytes = upstreamBytes;
+      // Which internal rule carried what is not measurable; whether the real Destinations it feeds
+      // sent anything is. If none did, nothing left the router either.
+      const delivered = targetsOut > 0 || targetsOutBytes > 0;
+      stats.outEvents = delivered ? upstream : 0;
+      stats.outBytes = delivered ? upstreamBytes : 0;
+    } else {
+      stats.inEvents = Math.max(targetsIn, stats.outEvents ?? 0);
+    }
+  }
+
+  // --- endRoute: events from Sources that reach Routes and that no enabled `final` rule claimed.
+  //     Cribl has no counter for the fallthrough, so this is positive evidence only: a Source whose
+  //     key no `final` rule matched at all sent every event to the end of the table. A Source a
+  //     `final` rule matched only partly may also fall through in part, but the breakdown can't say
+  //     how much, so it contributes nothing — endRoute reads blue rather than guessing green. ---
+  const fallthroughEventsByRoutesId = new Map<string, number>();
+  for (const table of bundle.routeTables) {
+    const claimed = new Set<string>();
+    for (const rule of table.routes) {
+      if (rule.disabled || !rule.final) continue;
+      for (const key of effectiveKeysByRule.get(rule.id) ?? []) claimed.add(key);
+    }
+    let events = 0;
+    for (const input of bundle.inputs) {
+      if (input.disabled || input.sendToRoutes === false || (input.connections?.length ?? 0) > 0) continue;
+      const key = metricsKey(input.type, input.id);
+      // The Source's own received volume, not its Pre-Processing OUT — the same evidence Flow
+      // Explorer reads, so endRoute agrees across both views.
+      if (!claimed.has(key)) events += sourceEvents[key]?.in ?? 0;
+    }
+    fallthroughEventsByRoutesId.set(`routes:${table.id}`, events);
   }
 
   // --- Output Router -> its real targets: infer per-target source attribution from the residual
@@ -667,7 +862,7 @@ export async function fetchConfigOnlyMetrics(
     }
   }
 
-  return { byNodeId, byRuleId };
+  return { byNodeId, byRuleId, fallthroughEventsByRoutesId };
 }
 
 /**
@@ -731,12 +926,20 @@ export function applyBlockedDestinationCorrection(
       outE = (outE ?? 0) + (target.outEvents ?? 0);
       outB = target.outBytes !== undefined ? (outB ?? 0) + target.outBytes : outB;
     }
-    if (anyTarget && (outE !== stats.outEvents || outB !== stats.outBytes)) {
-      byNodeId.set(node.id, { ...stats, outEvents: outE, outBytes: outB });
+    // This pass exists to propagate a *stuck* Destination's zeroing up to the router in front of it,
+    // not to restate the router's throughput. It used to overwrite `outEvents` with the sum of its
+    // targets' whole counters, which re-introduced exactly the over-reporting the router correction
+    // in `fetchConfigOnlyMetrics` removes — traffic reaching those Destinations by other paths. So
+    // it now only ever zeroes: if nothing left any target, nothing left the router; otherwise the
+    // attributed figure already computed stands.
+    if (!anyTarget) continue;
+    const nothingDelivered = (outE ?? 0) === 0 && (outB ?? 0) === 0;
+    if (nothingDelivered && ((stats.outEvents ?? 0) > 0 || (stats.outBytes ?? 0) > 0)) {
+      byNodeId.set(node.id, { ...stats, outEvents: 0, outBytes: stats.outBytes !== undefined ? 0 : undefined });
       changed = true;
     }
   }
 
-  return changed ? { byNodeId, byRuleId: metrics.byRuleId } : metrics;
+  return changed ? { ...metrics, byNodeId } : metrics;
 }
 

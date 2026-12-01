@@ -1,11 +1,16 @@
 import { useEffect, useState } from 'react';
 import { Spinner, Text, IconButton, Tooltip, CustomTooltipTrigger } from '@capra/core';
 import { ArrowUpRightFromSquare } from '@capra/icons';
-import { formatBytes, formatMetric, formatTimestamp } from '../lib/format';
+import { CollapseSectionsIcon, ExpandSectionsIcon } from './DrawerSectionIcons';
+import { formatBytes, formatMetric, formatRelativeAge, formatTimestamp } from '../lib/format';
+import { useCollectorRuns } from '../hooks/useCollectorRuns';
+import { DrawerSection } from './DrawerSection';
+import { useAppState } from '../state/AppState';
 import { fetchTrend, escapeFilterLiteral } from '../api/metrics';
 import { WORKER_HEALTH_APPEARANCE, type WorkerStatusRow } from '../api/workers';
 import { HEALTH_APPEARANCE, HEALTH_LABEL } from '../lib/health';
 import { explainWorkerRows, healthFromWorkerRows, worstWorkerRow } from '../hooks/useWorkerStatus';
+import { deriveNodeStatus } from './FlowCanvas/nodeStatus';
 import { criblEdgeNodeInfoPath } from '../lib/criblLinks';
 import type { ComponentStats } from '../lib/topologyConfigOnlyMetrics';
 import { realRawIdOf } from '../lib/topologyConfigOnlyMerge';
@@ -224,6 +229,20 @@ export interface NodeDetailPanelProps {
 }
 
 export function NodeDetailPanel({ loading, stats, node, ruleId, bundle, groupId, earliest, latest, functionErrors, workerRows, product = 'stream' }: NodeDetailPanelProps) {
+  // Collectors are the one Source kind with no connector status anywhere in Cribl's status
+  // endpoints, so their run history *is* their operational detail. Fetched on demand for the open
+  // node only (the hook no-ops on an undefined id), matching how trends are already handled here.
+  const isCollectorNode = node?.kind === 'source' && node.refType === 'collection';
+  const collectorRuns = useCollectorRuns(isCollectorNode ? groupId : undefined, isCollectorNode && node ? realRawIdOf(node.id) : undefined);
+
+  const { state: appState } = useAppState();
+  // Collapse state is per-drawer-subject: opening a different node (or a different Route rule)
+  // starts fresh rather than inheriting whatever was collapsed on the previous one.
+  const sectionResetKey = `${node?.id ?? ''}:${ruleId ?? ''}`;
+  const autoCollapseEmpty = appState.autoCollapseEmptyDrawerSections;
+  // A counter rather than a boolean so repeated presses of "Collapse empty" each fire, and so a
+  // section the reader has since reopened can be collapsed again.
+  const [sectionSignal, setSectionSignal] = useState<{ seq: number; mode: 'collapse' | 'expand' }>({ seq: 0, mode: 'collapse' });
   const [tableUnit, setTableUnit] = useState<'events' | 'bytes'>('events');
   const pipelineFunctions =
     node && PIPELINE_KINDS.has(node.kind) ? (node.raw as { conf: { functions?: RawPipelineFunction[] } } | undefined)?.conf.functions : undefined;
@@ -269,16 +288,23 @@ export function NodeDetailPanel({ loading, stats, node, ruleId, bundle, groupId,
       ? `This Pipeline has thrown ${formatMetric(stats.errEvents, 'events')} of real processing errors in the selected window — a genuine failure, not an intentional drop.`
       : undefined;
   const why = workerWhy ?? pipelineWhy;
-  // The box's own label reads the real status word driving it — the health behind `workerWhy`
-  // when there is one, or a plain "Error" for `pipelineWhy` (processing errors have no equivalent
-  // health state of their own in this app's vocabulary — see `NodeCard.tsx`'s own comment on
-  // why `errEvents` never feeds `health`).
-  const whyLabel = workerWhy ? HEALTH_LABEL[healthFromWorkerRows(workerRows)].toUpperCase() : pipelineWhy ? 'ERROR' : undefined;
+  // Processing errors drive the Pipeline's own status now — orange while it still forwards, red
+  // when nothing gets through — so the box names the same status the card is painted with, rather
+  // than a separate "Error" word the card never shows.
+  const pipelineStatus = pipelineWhy && node ? deriveNodeStatus(node, stats, workerRows) : undefined;
+  const whyLabel = workerWhy
+    ? HEALTH_LABEL[healthFromWorkerRows(workerRows)].toUpperCase()
+    : pipelineStatus
+      ? HEALTH_LABEL[pipelineStatus].toUpperCase()
+      : undefined;
   // The box's own background/label color, driven by that same real status — `warning` for a
-  // degraded (partially blocked) worker set, `danger` for a fully blocked one or a genuine
-  // Pipeline processing error (no equivalent "warning" tier for that case — a real thrown error
-  // is always treated as the same severity the box's own default danger tint already implied).
-  const whyAppearance = workerWhy ? HEALTH_APPEARANCE[healthFromWorkerRows(workerRows)] : pipelineWhy ? 'danger' : undefined;
+  // degraded (partially blocked) worker set or a Pipeline still forwarding despite errors, `danger`
+  // for a fully blocked one or a Pipeline forwarding nothing.
+  const whyAppearance = workerWhy
+    ? HEALTH_APPEARANCE[healthFromWorkerRows(workerRows)]
+    : pipelineStatus
+      ? HEALTH_APPEARANCE[pipelineStatus]
+      : undefined;
 
   // "Blocked since" — the worst real worker's own `lastFlushTime` (confirmed live to be a sane,
   // comparable wall-clock value, unlike the same API's own unreliable `blockedSince` field — see
@@ -309,6 +335,10 @@ export function NodeDetailPanel({ loading, stats, node, ruleId, bundle, groupId,
         ? `${node.configPath}?tab=status`
         : node?.configPath;
 
+  // The collapse/expand pair is always shown, so there is no longer an "is anything empty?" test to
+  // keep in step with the `isEmpty` expressions on the sections below. Both actions are meaningful
+  // whatever state the drawer is in.
+
   return (
     <div className="node-detail-panel">
       {loading && (
@@ -319,6 +349,33 @@ export function NodeDetailPanel({ loading, stats, node, ruleId, bundle, groupId,
 
       {!loading && stats && (
         <>
+          {/* Collapse and expand every section, as a pair. Previously a single "Collapse empty"
+              button, shown only when something was empty: once sections were closed there was no way
+              back except reopening each by hand. Always present now — either action is meaningful
+              whatever state the drawer is in, and each is one click from undoing the other. Icons
+              rather than words because the pair reads as one control, and the label lives in the
+              tooltip and the accessible name. */}
+          <div className="node-detail-panel-actions">
+            <button
+              type="button"
+              className="node-detail-section-action"
+              title="Collapse all sections"
+              aria-label="Collapse all sections"
+              onClick={() => setSectionSignal((s) => ({ seq: s.seq + 1, mode: 'collapse' }))}
+            >
+              <CollapseSectionsIcon />
+            </button>
+            <button
+              type="button"
+              className="node-detail-section-action"
+              title="Expand all sections"
+              aria-label="Expand all sections"
+              onClick={() => setSectionSignal((s) => ({ seq: s.seq + 1, mode: 'expand' }))}
+            >
+              <ExpandSectionsIcon />
+            </button>
+          </div>
+
           {why && (
             <div className={`node-detail-why-box node-detail-why-box--${whyAppearance}`}>
               <span className="node-detail-why-label">{whyLabel}</span>
@@ -346,10 +403,13 @@ export function NodeDetailPanel({ loading, stats, node, ruleId, bundle, groupId,
             </div>
           )}
 
-          <div className="node-detail-section">
-            <div className="node-detail-section-head">
-              <span className="node-detail-section-title">Volume</span>
-            </div>
+          <DrawerSection
+            title="Volume"
+            isEmpty={stats?.inEvents === undefined && stats?.outEvents === undefined && stats?.inBytes === undefined && stats?.outBytes === undefined}
+            autoCollapseEmpty={autoCollapseEmpty}
+            resetKey={sectionResetKey}
+            sectionSignal={sectionSignal}
+          >
             <div className="node-detail-card">
               <div className="node-detail-card-body">
                 <table className="node-detail-data-table">
@@ -391,17 +451,20 @@ export function NodeDetailPanel({ loading, stats, node, ruleId, bundle, groupId,
                 </table>
               </div>
             </div>
-          </div>
+          </DrawerSection>
 
           {/* Pipeline-role nodes only (`stats.errEvents` is `undefined` for every other kind).
               Shown even at 0, unlike the card's own compact badge, which only appears when
               there's something to flag — the drawer is where a user checks full detail, so a
               confirmed-clean "0" is useful information here, not clutter. */}
           {stats.errEvents !== undefined && (
-            <div className="node-detail-section">
-              <div className="node-detail-section-head">
-                <span className="node-detail-section-title">Processing Errors</span>
-              </div>
+            <DrawerSection
+              title="Processing Errors"
+              isEmpty={(stats?.errEvents ?? 0) === 0}
+              autoCollapseEmpty={autoCollapseEmpty}
+              resetKey={sectionResetKey}
+              sectionSignal={sectionSignal}
+            >
               <div className="node-detail-card">
                 <div className="node-detail-card-body">
                   <Text
@@ -418,20 +481,23 @@ export function NodeDetailPanel({ loading, stats, node, ruleId, bundle, groupId,
                   </div>
                 </div>
               </div>
-            </div>
+            </DrawerSection>
           )}
 
           {(node !== undefined || ruleId !== undefined) && (
-            <div className="node-detail-section">
-              <div className="node-detail-section-head">
-                <span className="node-detail-section-title">Trend</span>
-              </div>
+            <DrawerSection
+              title="Trend"
+              isEmpty={trendSeries.every((s) => s.points.length === 0)}
+              autoCollapseEmpty={autoCollapseEmpty}
+              resetKey={sectionResetKey}
+              sectionSignal={sectionSignal}
+            >
               <div className="node-detail-card">
                 <div className="node-detail-card-body">
                   <TrendChart series={trendSeries} formatValue={(v) => formatMetric(v, 'events')} />
                 </div>
               </div>
-            </div>
+            </DrawerSection>
           )}
 
           {/* Destination only, only once there's a real nonzero blocked count somewhere in the
@@ -447,22 +513,29 @@ export function NodeDetailPanel({ loading, stats, node, ruleId, bundle, groupId,
               and per-worker chart both already exclude it as noise — the same real signal, just
               read from this drawer's own data shape instead of a `FlowGraph`. */}
           {node?.kind === 'destination' && destinationIsConnectedAndFed && blockedTrendSeries.length > 0 && (
-            <div className="node-detail-section">
-              <div className="node-detail-section-head">
-                <span className="node-detail-section-title">Blocked</span>
-              </div>
+            <DrawerSection
+              title="Blocked"
+              isEmpty={blockedTrendSeries.length === 0}
+              autoCollapseEmpty={autoCollapseEmpty}
+              resetKey={sectionResetKey}
+              sectionSignal={sectionSignal}
+            >
               <div className="node-detail-card">
                 <div className="node-detail-card-body">
                   <TrendChart series={blockedTrendSeries} formatValue={(v) => Math.round(v).toLocaleString()} />
                 </div>
               </div>
-            </div>
+            </DrawerSection>
           )}
 
-          <div className="node-detail-section">
-            <div className="node-detail-section-head">
-              <span className="node-detail-section-title">Sources ({stats.sources.length})</span>
-              {sourcesHaveBytes && (
+          <DrawerSection
+            title={<>Sources ({stats.sources.length})</>}
+            isEmpty={(stats?.sources.length ?? 0) === 0}
+            autoCollapseEmpty={autoCollapseEmpty}
+            resetKey={sectionResetKey}
+            sectionSignal={sectionSignal}
+            headerAction={
+              sourcesHaveBytes && (
                 <div className="segmented node-detail-card-actions" role="group" aria-label="Sources table metric">
                   <button type="button" className={tableUnit === 'events' ? 'active' : ''} aria-pressed={tableUnit === 'events'} onClick={() => setTableUnit('events')}>
                     Events
@@ -471,8 +544,9 @@ export function NodeDetailPanel({ loading, stats, node, ruleId, bundle, groupId,
                     Bytes
                   </button>
                 </div>
-              )}
-            </div>
+              )
+            }
+          >
             <div className="node-detail-card">
               <div className="node-detail-card-body">
                 {stats.sources.length === 0 ? (
@@ -526,13 +600,16 @@ export function NodeDetailPanel({ loading, stats, node, ruleId, bundle, groupId,
                 )}
               </div>
             </div>
-          </div>
+          </DrawerSection>
 
           {pipelineFunctions && (
-            <div className="node-detail-section">
-              <div className="node-detail-section-head">
-                <span className="node-detail-section-title">Functions ({pipelineFunctions.length})</span>
-              </div>
+            <DrawerSection
+              title={<>Functions ({pipelineFunctions.length})</>}
+              isEmpty={pipelineFunctions.length === 0}
+              autoCollapseEmpty={autoCollapseEmpty}
+              resetKey={sectionResetKey}
+              sectionSignal={sectionSignal}
+            >
               <div className="node-detail-card">
                 <div className="node-detail-card-body">
                   {pipelineFunctions.length === 0 ? (
@@ -599,7 +676,7 @@ export function NodeDetailPanel({ loading, stats, node, ruleId, bundle, groupId,
                   )}
                 </div>
               </div>
-            </div>
+            </DrawerSection>
           )}
 
           {/* Persistent Queue detail — ported from the real Signal Path drawer, reading real per-
@@ -611,10 +688,13 @@ export function NodeDetailPanel({ loading, stats, node, ruleId, bundle, groupId,
               fetches that endpoint at all) — gated purely on whether any real worker actually
               reports PQ data at all, i.e. PQ is enabled on this component. */}
           {node !== undefined && workerRows && workerRows.some((r) => r.pq) && (
-            <div className="node-detail-section">
-              <div className="node-detail-section-head">
-                <span className="node-detail-section-title">Persistent Queue</span>
-              </div>
+            <DrawerSection
+              title="Persistent Queue"
+              isEmpty={!(workerRows ?? []).some((r) => r.pq)}
+              autoCollapseEmpty={autoCollapseEmpty}
+              resetKey={sectionResetKey}
+              sectionSignal={sectionSignal}
+            >
               <div className="node-detail-card">
                 <div className="node-detail-card-body">
                   <Text as="p" variant="body-xs-normal" color="subtle">
@@ -660,16 +740,17 @@ export function NodeDetailPanel({ loading, stats, node, ruleId, bundle, groupId,
                   </div>
                 </div>
               </div>
-            </div>
+            </DrawerSection>
           )}
 
           {node !== undefined && (node.kind === 'source' || node.kind === 'destination' || node.kind === 'outputRouter') && workerRows && workerRows.length > 0 && (
-            <div className="node-detail-section">
-              <div className="node-detail-section-head">
-                <span className="node-detail-section-title">
-                  Per-{WORKER_NOUN[product].toLowerCase()} status ({workerRows.length})
-                </span>
-              </div>
+            <DrawerSection
+              title={<>Per-{WORKER_NOUN[product].toLowerCase()} status ({workerRows.length})</>}
+              isEmpty={(workerRows?.length ?? 0) === 0}
+              autoCollapseEmpty={autoCollapseEmpty}
+              resetKey={sectionResetKey}
+              sectionSignal={sectionSignal}
+            >
               <div className="node-detail-card">
                 <div className="node-detail-card-body">
                   <div className="node-detail-table-scroll">
@@ -714,7 +795,153 @@ export function NodeDetailPanel({ loading, stats, node, ruleId, bundle, groupId,
                   </div>
                 </div>
               </div>
-            </div>
+            </DrawerSection>
+          )}
+
+          {/* Collection runs -- Collectors only. This is the one Source kind Cribl reports no
+              connector status for at all (excluded from both the group-scoped and the per-worker
+              `/system/status/inputs`), so before this its drawer could say nothing about why it had
+              or had not collected. Run history plus the selected run's own task log is the real
+              answer. Bounded by the job's TTL, which the empty state says outright rather than
+              letting an absent history read as "never ran". */}
+          {isCollectorNode && (
+            <DrawerSection
+              title={<>Collection runs{collectorRuns.runs.length > 0 ? ` (${collectorRuns.runs.length})` : ''}</>}
+              isEmpty={collectorRuns.runs.length === 0}
+              autoCollapseEmpty={autoCollapseEmpty}
+              resetKey={sectionResetKey}
+              sectionSignal={sectionSignal}
+            >
+              <div className="node-detail-card">
+                <div className="node-detail-card-body">
+                  {/* Stated before the run list, and independent of the selected time range, because
+                      the list below it is not: run records expire with the job's TTL (~4h) and a
+                      narrow time picker can leave every run outside the window. Either way the
+                      table goes empty and the card's colour honestly returns to idle, which is
+                      exactly when a reader most needs to be told the last attempt on record
+                      failed. Absent entirely when the newest run succeeded. */}
+                  {node?.failureSummary && (
+                    <Text as="p" variant="body-sm-semibold" FORCE__className="node-detail-last-failure">
+                      {node.failureSummary}
+                    </Text>
+                  )}
+                  {collectorRuns.status === 'loading' && (
+                    <Text as="p" variant="body-sm-normal" color="subtle">
+                      Loading run history...
+                    </Text>
+                  )}
+                  {collectorRuns.status === 'error' && (
+                    <Text as="p" variant="body-sm-normal" color="subtle">
+                      Run history could not be loaded.
+                    </Text>
+                  )}
+                  {collectorRuns.status === 'ready' && collectorRuns.runs.length === 0 && (
+                    <Text as="p" variant="body-sm-normal" color="subtle">
+                      No runs recorded. Cribl keeps a collection job&apos;s records only for the length of its
+                      configured time to live, so a collector that runs less often than that shows none here even
+                      when it is working normally.
+                    </Text>
+                  )}
+                  {collectorRuns.runs.length > 0 && (
+                    <div className="node-detail-table-scroll">
+                      <table className="node-detail-data-table">
+                        <thead>
+                          <tr>
+                            <th className="node-detail-th-left">Started</th>
+                            <th className="node-detail-th-left">Trigger</th>
+                            <th className="node-detail-th-left">Result</th>
+                            <th className="node-detail-th-left">Collected</th>
+                            <th className="node-detail-th-left">Took</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {collectorRuns.runs.map((run) => {
+                            const failed = run.tasksFailed > 0 || run.state === 'failed';
+                            const selected = run.runId === collectorRuns.selectedRunId;
+                            return (
+                              <tr
+                                key={run.runId}
+                                className={selected ? 'node-detail-run-row node-detail-run-row--selected' : 'node-detail-run-row'}
+                                onClick={() => collectorRuns.selectRun(run.runId)}
+                              >
+                                <td className="node-detail-td-left">{run.at ? formatRelativeAge(run.at) : '--'}</td>
+                                <td className="node-detail-td-left">{run.trigger}</td>
+                                <td
+                                  className={`node-detail-td-left node-detail-status-cell--${
+                                    failed ? 'danger' : run.state === 'finished' ? 'success' : 'default'
+                                  }`}
+                                >
+                                  {failed ? 'Failed' : run.state}
+                                </td>
+                                <td className="node-detail-td-left">
+                                  {formatMetric(run.collectedEvents, 'events')}
+                                  {run.collectedBytes > 0 ? ` / ${formatBytes(run.collectedBytes)}` : ''}
+                                </td>
+                                <td className="node-detail-td-left">
+                                  {run.durationMs !== undefined ? `${(run.durationMs / 1000).toFixed(1)}s` : '--'}
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+
+                  {collectorRuns.selectedRunId !== undefined && (
+                    <>
+                      <div className="node-detail-run-log-head">
+                        <Text as="span" variant="body-sm-semibold">
+                          Task log
+                        </Text>
+                        <Text as="span" variant="body-sm-normal" color="subtle">
+                          {collectorRuns.logsStatus === 'loading' ? 'Loading...' : `${collectorRuns.logs.length} entries`}
+                        </Text>
+                      </div>
+                      {collectorRuns.logsStatus === 'error' && (
+                        <Text as="p" variant="body-sm-normal" color="subtle">
+                          This run&apos;s task log is no longer available.
+                        </Text>
+                      )}
+                      {collectorRuns.logs.length > 0 && (
+                        <div className="node-detail-table-scroll node-detail-run-log">
+                          <table className="node-detail-data-table">
+                            <thead>
+                              <tr>
+                                <th className="node-detail-th-left">Time</th>
+                                <th className="node-detail-th-left">Stage</th>
+                                <th className="node-detail-th-left">Detail</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {collectorRuns.logs.map((entry, i) => {
+                                const problem = entry.level === 'error' || entry.level === 'warn';
+                                return (
+                                  <tr
+                                    key={`${entry.time}:${i}`}
+                                    className={problem ? 'node-detail-run-row--problem' : undefined}
+                                  >
+                                    <td className="node-detail-td-left">{new Date(entry.time).toLocaleTimeString()}</td>
+                                    <td className="node-detail-td-left">{entry.taskId ?? entry.channel}</td>
+                                    <td className="node-detail-td-left">
+                                      {entry.message}
+                                      {entry.currentState ? ` (${entry.previousState ?? '?'} -> ${entry.currentState})` : ''}
+                                      {/* The generic message is the label; `reason` is the actual
+                                          diagnosis, and only error lines carry one. */}
+                                      {entry.reason ? <div className="node-detail-run-reason">{entry.reason}</div> : null}
+                                    </td>
+                                  </tr>
+                                );
+                              })}
+                            </tbody>
+                          </table>
+                        </div>
+                      )}
+                    </>
+                  )}
+                </div>
+              </div>
+            </DrawerSection>
           )}
         </>
       )}

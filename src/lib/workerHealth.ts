@@ -94,9 +94,9 @@ export interface WorkerFleetRow {
  * there, so requiring it for a `good` verdict stays meaningful.
  */
 export function deriveWorkerHealth(w: WorkerFleetRow, product: GroupProductFilter = 'stream'): HealthStatus {
-  if (w.disconnected || w.blockedCount > 0) return 'blocked';
+  if (w.disconnected || w.blockedCount > 0) return 'failed';
   if (w.status !== undefined && w.status.trim().toLowerCase() !== 'healthy') return 'degraded';
-  if (product !== 'edge' && w.volumeIn === 0 && w.volumeOut === 0) return 'nodata';
+  if (product !== 'edge' && w.volumeIn === 0 && w.volumeOut === 0) return 'inert';
   return 'good';
 }
 
@@ -118,10 +118,10 @@ export function deriveWorkerHealth(w: WorkerFleetRow, product: GroupProductFilte
  * `lastMsgTime` at all.
  */
 export function lastSeenHealth(w: Pick<WorkerFleetRow, 'lastMsgTime' | 'disconnected'>, nowMs: number = Date.now()): HealthStatus {
-  if (w.disconnected) return 'blocked';
-  if (w.lastMsgTime === undefined) return 'nodata';
+  if (w.disconnected) return 'failed';
+  if (w.lastMsgTime === undefined) return 'inert';
   const ageMs = nowMs - w.lastMsgTime;
   if (ageMs < 60_000) return 'good';
   if (ageMs < 300_000) return 'degraded';
-  return 'blocked';
+  return 'failed';
 }

@@ -87,7 +87,7 @@ export function computeLaneOrder(graph: FlowGraph): LaneColumn[] {
   function tierOf(node: GraphNode): number {
     if (node.kind === 'source' && prePipelineFeederIds.has(node.id)) return 0;
     if (node.disabled) return 3;
-    if (node.health === 'nodata') return 2;
+    if (node.health === 'inert') return 2;
     return 1;
   }
   for (const lane of LANES) {

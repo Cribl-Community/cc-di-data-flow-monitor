@@ -26,6 +26,31 @@ policies:
   - object: '/m/:gid/system/status/outputs'
     actions: ['GET']
 
+  # api/collectors.ts — listCollectors(), for Pull Sources. Despite the path, this is Cribl's
+  # Collectors endpoint: its own OpenAPI operation is titled "List all Collectors"
+  # (operationId getSavedJob, tag `collectors`). Required because Collectors are absent from
+  # /m/:gid/system/inputs entirely — confirmed live with a real Collector configured, running and
+  # deployed, that endpoint still returned only push/internal Sources and zero `collection`
+  # entries — so without this the app cannot see Pull Sources at all.
+  - object: '/m/:gid/lib/jobs'
+    actions: ['GET']
+
+  # api/collectors.ts — listCollectorRuns(). Collectors also have no /m/:gid/system/status/inputs
+  # entry, so their operational health comes from run history instead (per-run task success/
+  # failure counts and collected-event totals). Read-only; this app never starts, cancels, or
+  # otherwise controls a job.
+  - object: '/m/:gid/jobs'
+    actions: ['GET']
+
+  # api/collectors.ts — fetchCollectorRunLogs(), for the detail drawer's Collection runs section.
+  # Leader-level and unprefixed (the group id is the second path segment, not an /m/:gid prefix).
+  # The only place Cribl exposes per-task detail for a collection run — confirmed live that
+  # Collector activity appears nowhere in /system/logs/search's own cribl.log/audit.log output, so
+  # this is not substitutable by the log-search policy already declared below. Read-only; this app
+  # never starts, cancels, or otherwise controls a job.
+  - object: '/system/jobs/logs/:id/:gid'
+    actions: ['GET']
+
   # api/metrics.ts — queryMetrics() (Leader-level; confirmed live that /m/:gid/system/metrics/*
   # 404s, group scoping happens via a __worker_group dimension in the query itself instead)
   - object: '/system/metrics/query'

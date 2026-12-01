@@ -45,6 +45,13 @@ const injectScriptFromQueryPlugin = () => {
   let initScriptUrl: string | null = null;
   return {
     name: 'inject-script-from-query',
+    // Dev server only. This plugin injects a <script src> taken straight from a `?init=` query
+    // parameter — exactly the shape of a code-injection vector — and it exists purely so local
+    // harnesses can seed `window.CRIBL_API_URL` before the app boots. `transformIndexHtml` otherwise
+    // also runs during `vite build`, where it happens to find no URL and inject nothing; the built
+    // HTML is clean today only because of that accident. Making it serve-only means a production
+    // build cannot reach this code path at all, rather than relying on there being no query string.
+    apply: 'serve' as const,
     configureServer(server: ViteDevServer) {
       const root = server.config.root;
       const watched = WATCHED_CONFIG_FILES.map((rel) => join(root, rel));

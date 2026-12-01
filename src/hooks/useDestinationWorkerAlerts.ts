@@ -37,7 +37,7 @@ export function workerAlertSeverity(rows: WorkerStatusRow[] | undefined): Worker
  * `degraded` by a merely-partial worker alert.
  */
 export function withWorkerAlert(baseHealth: HealthStatus, severity: WorkerAlertSeverity): HealthStatus {
-  if (severity === 'all') return worseOf(baseHealth, 'blocked');
+  if (severity === 'all') return worseOf(baseHealth, 'failed');
   if (severity === 'partial') return worseOf(baseHealth, 'degraded');
   return baseHealth;
 }

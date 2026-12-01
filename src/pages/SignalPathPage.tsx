@@ -8,6 +8,7 @@ import { escapeFilterLiteral } from '../api/metrics';
 import { listWorkers } from '../api/workers';
 import { buildWorkerGroupByHostname } from '../lib/crossDeploymentChain';
 import { timeRangeToWindow } from '../hooks/useFlowGraph';
+import { fetchArrivalHistory, type ArrivalHistory } from '../api/metrics';
 import { buildConfigOnlyGraph } from '../lib/topologyConfigOnly';
 import { fetchConfigOnlyMetrics, applyBlockedDestinationCorrection, type SignalPathMetrics } from '../lib/topologyConfigOnlyMetrics';
 import { mergeConfigOnlyGraphs, mergeConfigOnlyMetrics, realRawIdOf, realRuleId, ruleGroupId } from '../lib/topologyConfigOnlyMerge';
@@ -15,15 +16,20 @@ import { useSkipFirstEffect, useDebouncedCallback } from '../hooks/useAutoRefres
 import { useFunctionErrors } from '../hooks/useFunctionErrors';
 import { useWorkerStatus, workerRowsForNode } from '../hooks/useWorkerStatus';
 import { FlowCanvas, type SignalPathCaptureContext } from '../components/FlowCanvas/FlowCanvas';
+import { CompactCanvas } from '../components/FlowCanvas/CompactCanvas';
+import type { LaneControls } from '../components/FlowCanvas/laneFiltering';
 import type { RuleLike } from '../components/FlowCanvas/NodeCard';
 import { NodeDetailPanel } from '../components/NodeDetailPanel';
 import { PageHeader } from '../components/PageHeader';
+import { VolumeChicklets } from '../components/VolumeChicklets';
+import type { CanvasVolumeTotals } from '../lib/volumeTotals';
 import { CapturePanel } from '../components/CapturePanel';
 import { DrawerResizeHandle } from '../components/DrawerResizeHandle';
 import { useResizableDrawerWidth } from '../hooks/useResizableDrawerWidth';
 import { useClickOutside } from '../lib/useClickOutside';
 import { ALL_GROUPS_ID, AUTO_REFRESH_OPTIONS, CAPTURE_LEVEL_LABEL, type FlowGraph, type GraphNode, type GroupProductFilter, type NodeKind } from '../lib/types';
 import { GROUP_NOUN } from '../lib/productTerms';
+import { nodeSourceCategory, SOURCE_CATEGORY_LABEL } from '../lib/sourceCategory';
 import './SignalPathPage.css';
 
 /** Below the drawer's own title (component name / rule name / capture label), a slightly smaller
@@ -59,7 +65,22 @@ function captureDefaultFilterFor(
   metrics: SignalPathMetrics | undefined,
   bundlesByGroup: Map<string, RawTopologyBundle>,
 ): string | undefined {
-  if (context.kind === 'routes') return undefined;
+  // A Routes checkpoint belongs to one rule now, so it pre-fills from that rule's own attributed
+  // Sources — the same table the rule's drawer shows. Without a rule id (a checkpoint from before
+  // this, or one standing in for a rule whose box isn't rendered) there is still no single upstream
+  // set to attribute the whole table to, so it opens unfiltered as before.
+  if (context.kind === 'routes') {
+    if (!context.ruleId) return undefined;
+    const ruleBundle = bundlesByGroup.get(context.groupId);
+    const ruleInputTypeByRawId = new Map((ruleBundle?.inputs ?? []).map((i) => [i.id, i.type]));
+    const ruleClauses = (metrics?.byRuleId.get(context.ruleId)?.sources ?? [])
+      .map((s) => {
+        const type = ruleInputTypeByRawId.get(s.label);
+        return type ? `__inputId=='${escapeFilterLiteral(`${type}:${s.label}`)}'` : undefined;
+      })
+      .filter((c): c is string => c !== undefined);
+    return ruleClauses.length > 0 ? ruleClauses.join(' || ') : undefined;
+  }
   const bundle = bundlesByGroup.get(context.groupId);
   const inputTypeByRawId = new Map((bundle?.inputs ?? []).map((i) => [i.id, i.type]));
   if (context.kind === 'source') {
@@ -93,11 +114,15 @@ function drawerWidthFor(selection: Selection): number | undefined {
  * is fetched separately (`fetchConfigOnlyMetrics`, `lib/topologyConfigOnlyMetrics.ts`) and shown
  * only in the click-to-open detail drawer, driven by the shared top-bar Worker Group/Time
  * Range/Status filter (`AppState`, via `PageHeader`) — the same controls every other dashboard
- * uses. Events is the only unit shown across cards/canvas — no page-level Events/Bytes toggle
- * (`PageHeader`'s `showMetricToggle={false}` below); Bytes only ever appears as a secondary line
- * on Source/Destination cards, an aggregate row in their own drawers, and — for Destination
- * specifically, where a real per-source breakdown exists — the Sources table's own local switcher
- * (`NodeDetailPanel.tsx`).
+ * uses, including the Events/Bytes toggle.
+ *
+ * That toggle reaches the four summary tiles and nothing else here. Every card already shows both
+ * units where it has them — so there is no page-wide mode to switch, and switching one would
+ * take information away rather than add it. The tiles are the exception because they sit in the
+ * same slot as Flow Explorer's and Overview's, and a reader comparing the three needs them to be
+ * answering in the same unit. Bytes are genuine for the endpoints these tiles sum — Sources' IN
+ * and Destinations' OUT — and are the only unit a Pipeline has none of, which is why the tiles
+ * sum endpoints rather than every component.
  */
 export function SignalPathPage() {
   const { state, dispatch, refreshWorkerGroups } = useAppState();
@@ -168,6 +193,27 @@ export function SignalPathPage() {
   const [error, setError] = useState<string | undefined>(undefined);
   const [selection, setSelection] = useState<Selection>(undefined);
   const [pinned, setPinned] = useState(false);
+  // Per-lane search text, owned here rather than inside either canvas. The Detailed/Compact switcher
+  // is meant to change how the deployment is drawn and never which components are on screen — a
+  // search that vanished the moment you switched broke exactly that.
+  const [laneControls, setLaneControls] = useState<LaneControls>({});
+  // Reported up by whichever canvas is mounted. Held here rather than in each canvas so the summary
+  // sits in one place above both styles, and so switching style does not make it flicker away and
+  // back — the incoming canvas reports its own figures on mount.
+  const [canvasTotals, setCanvasTotals] = useState<CanvasVolumeTotals | undefined>(undefined);
+  // Pinned components, held here rather than in either canvas so a pin survives switching styles —
+  // the same reason `laneControls` lives here. A pin keeps a component's flow lines drawn after the
+  // pointer leaves; clicking the same pin again removes it.
+  const [pinnedIds, setPinnedIds] = useState<ReadonlySet<string>>(() => new Set());
+  const togglePin = useCallback((id: string) => {
+    setPinnedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }, []);
+  const clearPins = useCallback(() => setPinnedIds(new Set()), []);
   const { earliest, latest } = useMemo(() => timeRangeToWindow(state.timeRangeId), [state.timeRangeId]);
 
   const loadTopology = useCallback(() => {
@@ -215,7 +261,7 @@ export function SignalPathPage() {
   // ever going stale relative to a filter change: a real background refresh replaces `graph`/
   // `metrics` with fresh object references, forcing a full remeasure regardless of how the filter
   // itself is implemented.
-  useSkipFirstEffect(handleRefresh, [state.statusFilter, state.topSourcesEnabled]);
+  useSkipFirstEffect(handleRefresh, [state.statusFilter, state.sourceCategory, state.topSourcesEnabled]);
   // Debounced so a lane's own free-text search box triggers one background refresh shortly after
   // typing stops, not one per keystroke — see `FlowCanvas`'s own `onFilterChange` prop.
   const debouncedRefreshOnTextFilter = useDebouncedCallback(handleRefresh, 600);
@@ -224,11 +270,35 @@ export function SignalPathPage() {
   // shared `mergeFlowGraphs`, `lib/topology.ts`, plus this page's own rule-id-scoping fix on top;
   // see that function's own doc comment) whenever more than one real group is in scope. A
   // single-group graph is returned unchanged, so this is a no-op wrapper in the common case.
+  // Arrival history per group, for idle/overdue detection. Deliberately its own fetch rather than
+  // part of `fetchConfigOnlyMetrics`: it spans the whole retained metrics window instead of the
+  // selected time range (see `fetchArrivalHistory`), so it must not be re-fetched every time the
+  // time-range picker moves. Failure is non-fatal — Sources simply carry no cadence, which is the
+  // behaviour this page had before it existed.
+  const [arrivalByGroup, setArrivalByGroup] = useState<Map<string, ArrivalHistory>>(new Map());
+  useEffect(() => {
+    if (bundlesByGroup.size === 0) return;
+    let cancelled = false;
+    Promise.all(
+      [...bundlesByGroup.keys()].map((gid) =>
+        fetchArrivalHistory({ groupId: gid })
+          .then((h) => [gid, h] as const)
+          .catch(() => undefined),
+      ),
+    ).then((entries) => {
+      if (cancelled) return;
+      setArrivalByGroup(new Map(entries.filter((e): e is readonly [string, ArrivalHistory] => e !== undefined)));
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [bundlesByGroup]);
+
   const perGroupGraphs = useMemo(() => {
     const result = new Map<string, FlowGraph>();
-    for (const [gid, bundle] of bundlesByGroup) result.set(gid, buildConfigOnlyGraph(bundle, workerGroupByHostname));
+    for (const [gid, bundle] of bundlesByGroup) result.set(gid, buildConfigOnlyGraph(bundle, workerGroupByHostname, arrivalByGroup.get(gid)));
     return result;
-  }, [bundlesByGroup, workerGroupByHostname]);
+  }, [bundlesByGroup, workerGroupByHostname, arrivalByGroup]);
 
   const graph = useMemo(() => {
     const entries = scopedGroups
@@ -322,14 +392,16 @@ export function SignalPathPage() {
         : selection?.kind === 'capture'
           ? `Capture — ${CAPTURE_LEVEL_LABEL[selection.context.level]}`
           : '';
-  const drawerSubtitle =
-    selection?.kind === 'node'
-      ? NODE_KIND_SUBTITLE[selection.node.kind]
-      : selection?.kind === 'rule'
-        ? 'Route Rule'
-        : selection?.kind === 'capture'
-          ? 'Live Capture'
-          : undefined;
+  // "SOURCE · STREAMING" — the kind, plus a Source's own category (`lib/sourceCategory.ts`; only
+  // Sources have one, and it is the same word the top bar's Source filter uses).
+  const drawerSubtitle = (() => {
+    if (selection?.kind === 'rule') return 'Route Rule';
+    if (selection?.kind === 'capture') return 'Live Capture';
+    if (selection?.kind !== 'node') return undefined;
+    const kind = NODE_KIND_SUBTITLE[selection.node.kind];
+    const category = nodeSourceCategory(selection.node);
+    return [kind, category ? SOURCE_CATEGORY_LABEL[category] : undefined].filter(Boolean).join(' · ') || undefined;
+  })();
   const drawerStats =
     selection?.kind === 'node'
       ? correctedMetrics?.byNodeId.get(selection.node.id)
@@ -366,7 +438,26 @@ export function SignalPathPage() {
 
   return (
     <div className="view-page">
-      <PageHeader title="Signal Path" showMetricToggle={false} showTopSourcesToggle>
+      <PageHeader
+        title="Signal Path"
+        showTopSourcesToggle
+        showCanvasStyle
+        summary={
+          /* Reported up by whichever canvas is drawn (`onTotalsChange`), so the same summary reads
+             identically in both styles — and so the figures can narrow to one component the moment
+             the canvas focuses on it, which only the canvas knows. */
+          graph && graph.nodes.length > 0 && canvasTotals ? (
+            <VolumeChicklets
+              countLabel="Components"
+              count={canvasTotals.flowCount}
+              inValue={canvasTotals.inValue}
+              outValue={canvasTotals.outValue}
+              unit={state.metric}
+              scopeLabel={canvasTotals.scopeLabel}
+            />
+          ) : undefined
+        }
+      >
         <Tooltip title="Refresh" placement="bottom">
           <CustomTooltipTrigger>
             <IconButton
@@ -402,10 +493,35 @@ export function SignalPathPage() {
             <EmptyState size="lg" title="Nothing configured yet" description={`This ${groupNoun} has no Sources, Routes, or Destinations configured.`} />
           </div>
         )}
-        {graph && graph.nodes.length > 0 && (
+        {/* Two renderers over one graph. Both read the same filters and the same per-source
+            attribution — see `laneFiltering.ts`, which they share — so switching style changes how
+            the deployment is drawn, never which components are on screen. */}
+        {graph && graph.nodes.length > 0 && state.canvasStyle === 'compact' && (
+          <CompactCanvas
+            graph={graph}
+            statusFilter={state.statusFilter}
+            sourceCategory={state.sourceCategory}
+            onSelectNode={(node) => setSelection({ kind: 'node', node })}
+            onSelectRule={(rule) => setSelection({ kind: 'rule', rule })}
+            metrics={correctedMetrics}
+            workerStatusByNodeId={workerStatusByNodeId}
+            groupProductById={groupProductById}
+            onFilterChange={debouncedRefreshOnTextFilter}
+            topSourcesEnabled={state.topSourcesEnabled}
+            topSourcesCount={state.topSourcesCount}
+            laneControls={laneControls}
+            onLaneControlsChange={setLaneControls}
+            onTotalsChange={setCanvasTotals}
+            totalsUnit={state.metric}
+            pinnedIds={pinnedIds}
+            onTogglePin={togglePin}
+          />
+        )}
+        {graph && graph.nodes.length > 0 && state.canvasStyle !== 'compact' && (
           <FlowCanvas
             graph={graph}
             statusFilter={state.statusFilter}
+            sourceCategory={state.sourceCategory}
             onSelectNode={(node) => setSelection({ kind: 'node', node })}
             onSelectRule={(rule) => setSelection({ kind: 'rule', rule })}
             onCapture={(context) => setSelection({ kind: 'capture', context })}
@@ -419,7 +535,22 @@ export function SignalPathPage() {
             onFilterChange={debouncedRefreshOnTextFilter}
             topSourcesEnabled={state.topSourcesEnabled}
             topSourcesCount={state.topSourcesCount}
+            laneControls={laneControls}
+            onLaneControlsChange={setLaneControls}
+            onTotalsChange={setCanvasTotals}
+            totalsUnit={state.metric}
+            pinnedIds={pinnedIds}
+            onTogglePin={togglePin}
           />
+        )}
+
+        {/* Only while pins are actually in use — a control that clears nothing is noise. Sits over
+            the canvas's bottom-right corner rather than inside it, so it stays put while the canvas
+            scrolls and neither canvas has to know it exists. */}
+        {pinnedIds.size > 0 && (
+          <button type="button" className="canvas-pins-clear" onClick={clearPins}>
+            Clear {pinnedIds.size} pin{pinnedIds.size === 1 ? '' : 's'}
+          </button>
         )}
       </div>
 

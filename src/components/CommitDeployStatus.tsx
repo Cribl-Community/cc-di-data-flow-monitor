@@ -1,5 +1,5 @@
-import { IconButton, Tooltip, CustomTooltipTrigger } from '@capra/core';
-import { Git, ArrowUpRightFromSquare, InfoOutlined } from '@capra/icons';
+import { Tooltip, CustomTooltipTrigger } from '@capra/core';
+import { WarningSolid } from '@capra/icons';
 import { criblCommitDeployPath } from '../lib/criblLinks';
 import type { GroupProductFilter } from '../lib/types';
 import { GROUP_NOUN } from '../lib/productTerms';
@@ -10,8 +10,9 @@ interface CommitDeployStatusProps {
   pendingCommits: number;
   /** How many in-scope groups have a committed configuration that isn't deployed yet. */
   pendingDeployGroups: number;
-  /** The one real Worker Group to send the redirect icon to — `undefined` under "All Worker
-   *  Groups" (no single group to name in the URL), which hides the icon rather than guessing one. */
+  /** The one real Worker Group to send the redirect to — `undefined` under "All Worker Groups" (no
+   *  single group to name in the URL), which makes the warning a plain indicator rather than a
+   *  link, instead of guessing a group. */
   redirectGroupId: string | undefined;
   /** Which real Cribl URL shape `redirectGroupId` needs — Stream and Edge groups live under
    *  completely different Leader UI path prefixes (see `criblCommitDeployPath`'s own doc comment).
@@ -20,63 +21,51 @@ interface CommitDeployStatusProps {
   redirectProduct: GroupProductFilter;
 }
 
+/** Why pending work matters here, not just in Cribl. Carried in the same tooltip as the count so
+ *  there is one thing to hover rather than a warning and an adjacent "i" that explain each other. */
+const ACCURACY_NOTE =
+  'Flow accuracy and source attribution depend on this being clear. Once the changes are deployed, wait for data to start flowing and refresh if they are not visible, then use a shorter time window to see only the latest flow.';
+
 /**
- * One combined status tag, styled like the Signal Path Route rules' own "Final" tag (a sharp-
- * cornered rectangle with a real border/fill, not a pill) — success/danger instead of accent,
- * since this is a real pending-vs-clean signal. Sized to match the rest of the top bar
- * (`dimension.component.md`, same as `.pill-select`/`.segmented`). Always shown with its real
- * combined count, including at zero (green *is* the "nothing pending" state, not something to
- * hide). The label itself is purely for visibility (`role="status"`, plain `title` hover text, no
- * button semantics) — the real interactive part is the redirect icon nested inside the same box,
- * matching the Signal Path card's own "open in Cribl" icon exactly (same icon, same
- * `Tooltip`+`IconButton`, same `window.open(..., '_blank', 'noopener,noreferrer')`). Reused as-is
- * by every page via `PageHeader.tsx`, which computes the two counts from
- * `state.workerGroups`/`selectedGroupId`.
+ * A single warning triangle, shown only when there is something pending.
+ *
+ * It was a full "Pending Commit & Deploy (n)" tag that was always present, including at zero — the
+ * clean state occupied as much of the top bar as the state worth acting on, and an adjacent "i"
+ * button carried a second tooltip explaining why the first one mattered. Now: nothing at all when
+ * the count is zero, and one triangle when it is not, whose tooltip states the count and then the
+ * accuracy note beneath it.
+ *
+ * The triangle keeps the redirect: it is the thing you would click on seeing it, and burying that
+ * in a second control was what made the old tag wide. Without a single group to name (under "All
+ * Worker Groups") it degrades to a plain indicator rather than linking somewhere arbitrary.
  */
 export function CommitDeployStatus({ pendingCommits, pendingDeployGroups, redirectGroupId, redirectProduct }: CommitDeployStatusProps) {
   const total = pendingCommits + pendingDeployGroups;
-  const clean = total === 0;
-  const detail = clean
-    ? 'No uncommitted configuration changes, and every group is fully deployed.'
-    : [
-        pendingCommits > 0 ? `${pendingCommits} uncommitted configuration change${pendingCommits === 1 ? '' : 's'}` : undefined,
-        pendingDeployGroups > 0
-          ? `${pendingDeployGroups} ${GROUP_NOUN[redirectProduct]}${pendingDeployGroups === 1 ? '' : 's'} with committed changes not yet deployed`
-          : undefined,
-      ]
-        .filter(Boolean)
-        .join('; ');
+  // Nothing pending is not a state worth any pixels: green-at-zero was reassurance nobody asked for,
+  // in the row with the least room for it.
+  if (total === 0) return null;
+
+  const parts = [
+    pendingCommits > 0 ? `${pendingCommits} uncommitted configuration change${pendingCommits === 1 ? '' : 's'}` : undefined,
+    pendingDeployGroups > 0
+      ? `${pendingDeployGroups} ${GROUP_NOUN[redirectProduct]}${pendingDeployGroups === 1 ? '' : 's'} with committed changes not yet deployed`
+      : undefined,
+  ].filter(Boolean);
+  const countLine = `${parts.join('; ')} — not yet on the Workers.`;
+  const title = `${countLine}\n\n${ACCURACY_NOTE}${redirectGroupId ? '\n\nSelect to review in Cribl.' : ''}`;
 
   return (
-    <div className="commit-deploy-group">
-      <Tooltip
-        title="For flow accuracy and correct source attribution, please ensure there are no Commit & Deploy items pending. After the changes are deployed, please wait for the data flow to start and refresh the page if the changes are not visible. After changes are applied, use a shorter time window to see only the latest flow related information"
-        placement="bottom"
-      >
-        <CustomTooltipTrigger>
-          <button type="button" className="commit-deploy-info" aria-label="Why Commit & Deploy status matters for flow accuracy">
-            <InfoOutlined />
-          </button>
-        </CustomTooltipTrigger>
-      </Tooltip>
-      <div className={clean ? 'commit-deploy-tag commit-deploy-tag--ok' : 'commit-deploy-tag commit-deploy-tag--pending'}>
-        <span className="commit-deploy-label" role="status" title={detail}>
-          <Git aria-hidden="true" />
-          Pending Commit &amp; Deploy ({total})
-        </span>
-        {redirectGroupId && (
-          <Tooltip title="Review in Cribl" placement="bottom">
-            <IconButton
-              icon={ArrowUpRightFromSquare}
-              aria-label="Review pending commits and deploys in Cribl"
-              size="sm"
-              variant="tertiary"
-              FORCE__className="commit-deploy-redirect"
-              onClick={() => window.open(criblCommitDeployPath(redirectGroupId, redirectProduct), '_blank', 'noopener,noreferrer')}
-            />
-          </Tooltip>
-        )}
-      </div>
-    </div>
+    <Tooltip title={title} placement="bottom">
+      <CustomTooltipTrigger>
+        <button
+          type="button"
+          className="commit-deploy-warning"
+          aria-label={`${countLine} ${ACCURACY_NOTE}`}
+          onClick={redirectGroupId ? () => window.open(criblCommitDeployPath(redirectGroupId, redirectProduct), '_blank', 'noopener,noreferrer') : undefined}
+        >
+          <WarningSolid aria-hidden="true" />
+        </button>
+      </CustomTooltipTrigger>
+    </Tooltip>
   );
 }

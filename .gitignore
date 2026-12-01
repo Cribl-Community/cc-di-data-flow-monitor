@@ -1,0 +1,8 @@
+.DS_Store
+._*
+package-build/
+node_modules/.cache/
+node_modules/.tmp/
+node_modules/.package-lock.json
+*.tsbuildinfo
+npm-debug.log*

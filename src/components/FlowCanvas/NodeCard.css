@@ -17,6 +17,40 @@
   box-shadow: token('shadow.low.down');
 }
 
+/* The pin. Hidden until the card is hovered so an unpinned canvas reads as a canvas rather than a
+   wall of buttons — but always visible once set, since a pin that disappeared with the pointer would
+   be impossible to find again in order to remove it. */
+.node-card-pin {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: none;
+  border-radius: token('radius.md');
+  background: transparent;
+  color: token('color.foreground.subtle');
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity token('motion.duration.short') token('motion.easing.standard');
+}
+
+.node-card:hover .node-card-pin,
+.node-card-pin:focus-visible,
+.node-card-pin.is-pinned {
+  opacity: 1;
+}
+
+.node-card-pin.is-pinned {
+  color: token('color.foreground.info.default');
+}
+
+.node-card-pin svg {
+  width: 13px;
+  height: 13px;
+}
+
 /* The "stretched button" pattern: a real, focusable control the size of the whole card, sitting
    behind everything else in stacking order (see `.node-card-top`'s own z-index) so its focus ring
    traces the card's own edges for free via `inset: 0` + `border-radius: inherit`, without the card
@@ -59,7 +93,7 @@
   opacity: 0.5;
 }
 
-/* Ledger direction: no tinted background — every card sits on the same plain panel color, status
+/* No tinted background — every card sits on the same plain panel color, status
    lives in the colored left rail alone (a separate status word next to the label was removed as
    redundant with it — see `.node-card-top` below), rather than a wash across the whole card. */
 .node-card--success {
@@ -76,6 +110,65 @@
 
 .node-card--default {
   border-left-color: token('color.background.neutral.solid.default');
+}
+
+/* The Routes card: a plain box with no status rail at all. Its rules carry their own statuses on
+   their own rows, and a rolled-up colour on the card only repeated one of them less precisely.
+   Resets the left edge to exactly the border every other side has, rather than a neutral-grey
+   rail, which would still read as a status ("not in use"). */
+.node-card--no-status {
+  border-left: token('border.default');
+}
+
+/* The Routes lane's own container. Each rule is its own box now, so the card that used to hold them
+   has nothing left to draw — but it keeps its place in the DOM, because the canvas measures it for
+   the lane's x position and every edge into and out of Routes anchors against it. */
+.node-card--bare {
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  padding: 0;
+  cursor: default;
+}
+
+.node-card--bare:hover {
+  box-shadow: none;
+}
+
+/* With no card there is no card header either: the lane's own "ROUTES" title already names it, and
+   a second heading directly beneath, floating over nothing, read as a leftover. */
+.node-card--bare .node-card-top {
+  display: none;
+}
+
+/* What that header carried and is worth keeping — the link into Cribl's own Routes page. A quiet
+   text link under the boxes, matching the compact canvas's own "Open routes table". */
+.route-open-in-cribl {
+  position: relative;
+  z-index: 1;
+  appearance: none;
+  border: 0;
+  background: transparent;
+  padding: 0;
+  margin-top: token('spacing.xs');
+  font: inherit;
+  font-size: 10px;
+  color: token('color.foreground.placeholder');
+  cursor: pointer;
+  text-align: left;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.route-open-in-cribl:hover {
+  color: token('color.foreground.default');
+}
+
+/* `idle` — a Source that runs on a schedule and is simply between runs. Deliberately its
+   own hue rather than reusing neutral grey: grey means "no data, and we can't say why",
+   and the entire point of this status is that we *can* say why. See `HEALTH_APPEARANCE`. */
+.node-card--info {
+  border-left-color: token('color.background.info.solid.default');
 }
 
 .node-card-top {
@@ -119,35 +212,6 @@
    than an arbitrary icon size, matching the same "hit-area vs visible glyph" reasoning already
    established for the worker-alert badge (`WorkerAlertBadge.css`). Purely a status indicator (the
    real detail lives in the drawer once opened), so no hit-area/click affordance of its own. */
-.node-card-pq {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  width: 16px;
-  height: 16px;
-  flex-shrink: 0;
-}
-
-.node-card-pq svg {
-  width: 16px;
-  height: 16px;
-}
-
-.node-card-pq--success {
-  color: token('color.foreground.success.default');
-}
-
-.node-card-pq--warning {
-  color: token('color.foreground.warning.default');
-}
-
-.node-card-pq--danger {
-  color: token('color.foreground.danger.default');
-}
-
-.node-card-pq--default {
-  color: token('color.foreground.neutral.default');
-}
 
 /* Always danger — unlike PQ health (which has a real multi-state spectrum), a nonzero processing
    error count is unambiguously a problem, so there's no other tone this would ever need. */
@@ -177,13 +241,30 @@ button.node-card-err-badge {
   flex-shrink: 0;
 }
 
+/* The window-independent "last run failed" badge. Deliberately the same danger foreground token
+   and the same 14px glyph as the processing-error badge beside it — both say "this component has a
+   real fault", and giving them two different visual weights would imply a severity difference the
+   model doesn't draw. Icon only: the sentence itself is long enough that it belongs in the tooltip
+   and the drawer, not inline on a card this compact. */
+.node-card-last-failure-badge {
+  display: flex;
+  align-items: center;
+  flex-shrink: 0;
+  color: token('color.foreground.danger.default');
+}
+
+.node-card-last-failure-badge svg {
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+}
+
 .node-card-chain {
   display: flex;
   align-items: center;
   gap: token('spacing.xs');
   color: token('color.foreground.accent.default');
 }
-
 .node-card-chain svg {
   width: 12px;
   height: 12px;
@@ -312,20 +393,31 @@ button.node-card-cross-deployment-link:focus-visible {
   z-index: 1;
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  /* Real separation between boxes, where rows inside one card only needed a hairline. */
+  gap: token('spacing.xs');
   margin: 0;
   padding: 0;
   list-style: none;
 }
 
+/* Each rule is its own box, matching every other lane's card: same border, radius and panel
+   background, and the same 3px status rail on the left. The row separator this used to need is gone
+   — the boxes are separated by the list's own gap now. */
 .route-rules-list li {
   display: flex;
   flex-direction: column;
   gap: 2px;
   font: token('typography.body.xs.normal');
-  padding: token('spacing.xs') token('spacing.xs') token('spacing.xs') token('spacing.sm');
-  border-bottom: 1px solid token('color.border.neutral.subtle');
+  padding: token('spacing.xs') token('spacing.sm');
+  border: token('border.default');
   border-left: 3px solid token('color.background.neutral.solid.default');
+  border-radius: token('radius.lg');
+  background: token('color.background.panel.solid');
+  transition: box-shadow token('motion.duration.short') token('motion.easing.standard');
+}
+
+.route-rules-list li.route-rule-clickable:hover {
+  box-shadow: token('shadow.low.down');
 }
 
 .route-rule-row-top {
@@ -365,6 +457,11 @@ li.route-rule-row--default {
   border-left-color: token('color.background.neutral.solid.default');
 }
 
+/* Idle — the rule is live and its targets are fine, just nothing moving right now. */
+li.route-rule-row--info {
+  border-left-color: token('color.background.info.solid.default');
+}
+
 /* Slightly larger than the row's own inherited `body.xs.normal` (10px) — at that size, next to
    the bold route name, the index read as too faint to register as a number at a glance. */
 .route-rule-index {
@@ -378,10 +475,10 @@ li.route-rule-row--default {
    comment) — a small gap and a hairline top border set it apart from the real, user-configured
    rule list right above it, without a heavier visual treatment that would suggest it's somehow
    less "real" than it is (its own connections behave exactly like any other rule's). */
+/* The implicit fallthrough sits a little apart from the configured rules above it. The separating
+   rule this used to draw is unnecessary now that each rule is a box in its own right. */
 .route-rules-list--end-route {
   margin-top: token('spacing.xs');
-  padding-top: token('spacing.xs');
-  border-top: 1px solid token('color.border.neutral.subtle');
 }
 
 .route-rules-list--end-route li:last-child {
@@ -448,18 +545,4 @@ li.route-rule-row--default {
   text-transform: uppercase;
   letter-spacing: 0.03em;
   color: token('color.foreground.accent.default');
-}
-
-.route-rules-toggle {
-  /* Same stretch-link-interception fix as `.route-rules-list` above — this is a separate flex-item
-     sibling, not a descendant of that list, so it needs its own promotion. */
-  position: relative;
-  z-index: 1;
-  display: block;
-  width: 100%;
-  text-align: left;
-  background: none;
-  border: none;
-  cursor: pointer;
-  padding: token('spacing.xs') 0 0;
 }

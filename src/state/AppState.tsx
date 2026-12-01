@@ -2,10 +2,12 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useReducer,
 import { listWorkerGroups } from '../api/groups';
 import { getKv, setKv } from '../api/kv';
 import type { CriblUser } from '../lib/cribl-globals';
+import type { SourceCategoryFilter } from '../lib/sourceCategory';
 import {
   DEFAULT_PREFERENCES,
   type AutoRefreshOption,
   type FlowAnimationStyle,
+  type CanvasStyle,
   type GroupProductFilter,
   type SavedView,
   type SidebarMode,
@@ -89,6 +91,13 @@ interface AppState {
   metric: VolumeUnit;
   timeRangeId: TimeRangeOption['id'];
   statusFilter: StatusFilter;
+  /** The top bar's Source-type switcher — All / Streaming / Scheduled / Internal
+   *  (`lib/sourceCategory.ts`). Filters which Sources are shown, independently of `statusFilter`:
+   *  the two narrow on different axes (what a Source *is* versus how it's currently *behaving*)
+   *  and combine rather than overriding each other, unlike `topSourcesEnabled` below. Session-only
+   *  and not persisted, the same "live filter, not a durable setting" precedent `statusFilter`
+   *  above already sets. */
+  sourceCategory: SourceCategoryFilter;
   /** The "Top N Active" filter's own on/off state (Signal Path/Flow Explorer top bars) — a real
    *  6th option in the same status-filter row as All/Enabled/Active/Unhealthy/No data
    *  (`PageHeader.tsx`), mutually exclusive with `statusFilter` (see the reducer's own `statusFilter/
@@ -101,6 +110,8 @@ interface AppState {
    *  the persisted half of that same filter (`UserPreferences.topSourcesCount`, one of
    *  `TOP_SOURCES_COUNT_OPTIONS`, default 10). */
   topSourcesCount: number;
+  /** See `UserPreferences.autoCollapseEmptyDrawerSections`. */
+  autoCollapseEmptyDrawerSections: boolean;
 
   /** One-shot pivot payload: the Overview page's "Volume Matrix" panel sets this right before
    *  navigating to Flow Explorer, so that page can pin down to exactly the one Source ->
@@ -121,6 +132,9 @@ interface AppState {
   theme: UserPreferences['theme'];
   autoRefreshId: AutoRefreshOption['id'];
   flowAnimationStyle: FlowAnimationStyle;
+  /** Which Signal Path canvas to draw — see `CanvasStyle`. Persisted, so someone who works in
+   *  the compact canvas lands there next time rather than re-selecting it. */
+  canvasStyle: CanvasStyle;
   /** Worker Inventory's own mini-bar "warn" cutoffs, one pair per `GroupProductFilter` — see
    *  `UserPreferences.cpuPressureWarnPctStream`'s own doc comment for why these deliberately stay
    *  a display-only preference, never wired into the worker's own real derived health/Status
@@ -150,8 +164,10 @@ type Action =
   | { type: 'metric/set'; metric: VolumeUnit }
   | { type: 'timeRange/set'; timeRangeId: TimeRangeOption['id'] }
   | { type: 'statusFilter/set'; statusFilter: StatusFilter }
+  | { type: 'sourceCategory/set'; sourceCategory: SourceCategoryFilter }
   | { type: 'topSources/setEnabled'; enabled: boolean }
   | { type: 'topSourcesCount/set'; count: number }
+  | { type: 'drawerAutoCollapse/set'; enabled: boolean }
   | { type: 'flowExplorer/setPendingFilter'; sourceLabel: string; destinationLabel: string }
   | { type: 'flowExplorer/clearPendingFilter' }
   | { type: 'sidebar/setCollapsed'; collapsed: boolean }
@@ -159,6 +175,7 @@ type Action =
   | { type: 'theme/set'; theme: UserPreferences['theme'] }
   | { type: 'autoRefresh/set'; autoRefreshId: AutoRefreshOption['id'] }
   | { type: 'flowAnimation/set'; flowAnimationStyle: FlowAnimationStyle }
+  | { type: 'canvasStyle/set'; canvasStyle: CanvasStyle }
   | { type: 'pressureThreshold/set'; metric: 'cpu' | 'mem' | 'disk'; product: GroupProductFilter; pct: number }
   | { type: 'savedViews/upsert'; view: SavedView }
   | { type: 'savedViews/remove'; id: string };
@@ -171,13 +188,16 @@ const initialState: AppState = {
   metric: DEFAULT_PREFERENCES.lastMetric,
   timeRangeId: DEFAULT_PREFERENCES.lastTimeRangeId,
   statusFilter: 'active',
+  sourceCategory: 'all',
   topSourcesEnabled: false,
   topSourcesCount: DEFAULT_PREFERENCES.topSourcesCount!,
+  autoCollapseEmptyDrawerSections: DEFAULT_PREFERENCES.autoCollapseEmptyDrawerSections!,
   sidebarMode: DEFAULT_PREFERENCES.sidebarMode,
   ...deriveSidebarFlags(DEFAULT_PREFERENCES.sidebarMode),
   theme: DEFAULT_PREFERENCES.theme,
   autoRefreshId: DEFAULT_PREFERENCES.autoRefreshId,
   flowAnimationStyle: DEFAULT_PREFERENCES.flowAnimationStyle,
+  canvasStyle: DEFAULT_PREFERENCES.canvasStyle,
   cpuPressureWarnPctStream: DEFAULT_PREFERENCES.cpuPressureWarnPctStream!,
   cpuPressureWarnPctEdge: DEFAULT_PREFERENCES.cpuPressureWarnPctEdge!,
   memPressureWarnPctStream: DEFAULT_PREFERENCES.memPressureWarnPctStream!,
@@ -213,6 +233,9 @@ function reducer(state: AppState, action: Action): AppState {
         autoRefreshId: action.prefs.autoRefreshId,
         // `?? default` — an existing user's stored preferences object predates this field too.
         flowAnimationStyle: action.prefs.flowAnimationStyle ?? DEFAULT_PREFERENCES.flowAnimationStyle,
+        canvasStyle: action.prefs.canvasStyle ?? DEFAULT_PREFERENCES.canvasStyle,
+        // `?? default` — an existing user's stored preferences predate this field, as do the
+        // ones holding the row-density setting it replaced (an unknown key is simply ignored).
         sidebarMode,
         ...deriveSidebarFlags(sidebarMode),
         metric: action.prefs.lastMetric,
@@ -228,6 +251,9 @@ function reducer(state: AppState, action: Action): AppState {
         diskPressureWarnPctEdge: action.prefs.diskPressureWarnPctEdge ?? DEFAULT_PREFERENCES.diskPressureWarnPctEdge!,
         // `?? default` — an existing user's stored preferences object predates this field too.
         topSourcesCount: action.prefs.topSourcesCount ?? DEFAULT_PREFERENCES.topSourcesCount!,
+        // `?? default` — an existing user's stored preferences object predates this field too.
+        autoCollapseEmptyDrawerSections:
+          action.prefs.autoCollapseEmptyDrawerSections ?? DEFAULT_PREFERENCES.autoCollapseEmptyDrawerSections!,
       };
     }
     case 'preferences/reset':
@@ -244,6 +270,7 @@ function reducer(state: AppState, action: Action): AppState {
         theme: DEFAULT_PREFERENCES.theme,
         autoRefreshId: DEFAULT_PREFERENCES.autoRefreshId,
         flowAnimationStyle: DEFAULT_PREFERENCES.flowAnimationStyle,
+        canvasStyle: DEFAULT_PREFERENCES.canvasStyle,
         sidebarMode: DEFAULT_PREFERENCES.sidebarMode,
         ...deriveSidebarFlags(DEFAULT_PREFERENCES.sidebarMode),
         metric: DEFAULT_PREFERENCES.lastMetric,
@@ -268,6 +295,7 @@ function reducer(state: AppState, action: Action): AppState {
         diskPressureWarnPctStream: DEFAULT_PREFERENCES.diskPressureWarnPctStream!,
         diskPressureWarnPctEdge: DEFAULT_PREFERENCES.diskPressureWarnPctEdge!,
         topSourcesCount: DEFAULT_PREFERENCES.topSourcesCount!,
+        autoCollapseEmptyDrawerSections: DEFAULT_PREFERENCES.autoCollapseEmptyDrawerSections!,
       };
     case 'savedViews/loaded':
       return { ...state, savedViews: action.views };
@@ -313,10 +341,17 @@ function reducer(state: AppState, action: Action): AppState {
     // combining the two (e.g. "Unhealthy" + "Top 10 Active" narrowed by both at once).
     case 'statusFilter/set':
       return { ...state, statusFilter: action.statusFilter, topSourcesEnabled: false };
+    // Deliberately does NOT clear `topSourcesEnabled`, unlike `statusFilter/set` above: "Top N
+    // Active" is a narrowing of the *status* axis, so picking a Source type alongside it is a
+    // coherent combination ("the busiest Collectors") rather than a conflicting one.
+    case 'sourceCategory/set':
+      return { ...state, sourceCategory: action.sourceCategory };
     case 'topSources/setEnabled':
       return { ...state, topSourcesEnabled: action.enabled };
     case 'topSourcesCount/set':
       return { ...state, topSourcesCount: action.count };
+    case 'drawerAutoCollapse/set':
+      return { ...state, autoCollapseEmptyDrawerSections: action.enabled };
     case 'flowExplorer/setPendingFilter':
       return { ...state, flowExplorerPendingFilter: { sourceLabel: action.sourceLabel, destinationLabel: action.destinationLabel } };
     case 'flowExplorer/clearPendingFilter':
@@ -334,6 +369,8 @@ function reducer(state: AppState, action: Action): AppState {
       return { ...state, autoRefreshId: action.autoRefreshId };
     case 'flowAnimation/set':
       return { ...state, flowAnimationStyle: action.flowAnimationStyle };
+    case 'canvasStyle/set':
+      return { ...state, canvasStyle: action.canvasStyle };
     case 'pressureThreshold/set': {
       const field = `${action.metric}PressureWarnPct${action.product === 'stream' ? 'Stream' : 'Edge'}` as
         | 'cpuPressureWarnPctStream'
@@ -456,6 +493,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       theme: state.theme,
       autoRefreshId: state.autoRefreshId,
       flowAnimationStyle: state.flowAnimationStyle,
+      canvasStyle: state.canvasStyle,
       lastWorkerGroupId: state.selectedGroupId,
       lastMetric: state.metric,
       lastTimeRangeId: state.timeRangeId,
@@ -467,6 +505,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       diskPressureWarnPctStream: state.diskPressureWarnPctStream,
       diskPressureWarnPctEdge: state.diskPressureWarnPctEdge,
       topSourcesCount: state.topSourcesCount,
+      autoCollapseEmptyDrawerSections: state.autoCollapseEmptyDrawerSections,
     };
     void setKv(userScopedKey(PREFS_KEY, userIdRef.current), prefs);
   }, [
@@ -474,6 +513,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     state.theme,
     state.autoRefreshId,
     state.flowAnimationStyle,
+    state.canvasStyle,
     state.selectedGroupId,
     state.metric,
     state.timeRangeId,
@@ -485,6 +525,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     state.diskPressureWarnPctStream,
     state.diskPressureWarnPctEdge,
     state.topSourcesCount,
+    state.autoCollapseEmptyDrawerSections,
   ]);
 
   // A genuinely stable reference (`dispatch` from `useReducer` never changes identity, and this

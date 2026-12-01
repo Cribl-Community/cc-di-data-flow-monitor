@@ -122,15 +122,6 @@
   outline-offset: 1px;
 }
 
-.ov-panel-action {
-  font: token('typography.body.xs.semibold');
-  color: token('color.foreground.accent.default');
-  background: none;
-  border: none;
-  padding: 0;
-  cursor: pointer;
-}
-
 /* A small, quiet caption in the panel head opposite the title — "as of 16:24", "worst of
    load/mem/disk", "top 8 by volume" — shared by several panels, so it lives here rather than in
    any one panel's own CSS file. */

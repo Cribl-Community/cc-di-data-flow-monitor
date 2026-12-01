@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { EmptyState, IconButton, Spinner, Tooltip, CustomTooltipTrigger } from '@capra/core';
 import { ReloadOutlined } from '@capra/icons';
 import { PageHeader } from '../components/PageHeader';
+import { VolumeChicklets } from '../components/VolumeChicklets';
 import { FlowExplorerTable } from '../components/FlowExplorer/FlowExplorerTable';
 import { useAppState } from '../state/AppState';
 import { useFlowGraph, useMultiGroupFlowGraph } from '../hooks/useFlowGraph';
@@ -9,6 +10,7 @@ import { useSkipFirstEffect, useDebouncedCallback } from '../hooks/useAutoRefres
 import { isGroupOfProduct, isSupportedGroup } from '../api/groups';
 import { ALL_GROUPS_ID, AUTO_REFRESH_OPTIONS, type GroupProductFilter } from '../lib/types';
 import { GROUP_NOUN } from '../lib/productTerms';
+import type { VolumeTotals } from '../lib/volumeTotals';
 import './FlowExplorerPage.css';
 
 export function FlowExplorerPage() {
@@ -95,14 +97,35 @@ export function FlowExplorerPage() {
   // their own (real inputs to `useFlowGraph`/`useMultiGroupFlowGraph`) — the shared status filter
   // doesn't (it's a pure client-side narrowing of the already-fetched `graph`), so it gets its own
   // explicit trigger here.
-  useSkipFirstEffect(handleRefresh, [state.statusFilter, state.topSourcesEnabled]);
+  useSkipFirstEffect(handleRefresh, [state.statusFilter, state.sourceCategory, state.topSourcesEnabled]);
   // Debounced so the table's own free-text search box triggers one background refresh shortly
   // after typing stops, not one per keystroke — see `FlowExplorerTable`'s own `onFilterChange` prop.
   const debouncedRefreshOnTextFilter = useDebouncedCallback(handleRefresh, 600);
 
+  // Lifted out of the table's own toolbar so the summary can sit in the top control row alongside
+  // Signal Path's. The table still computes it — only it knows which rows survive its own search,
+  // sort and filters (see its `onTotalsChange`). `useCallback` so the child's reporting effect
+  // doesn't re-fire on every render of this page.
+  const [tableTotals, setTableTotals] = useState<VolumeTotals | undefined>(undefined);
+  const handleTotalsChange = useCallback((totals: VolumeTotals) => setTableTotals(totals), []);
+
   return (
     <div className="view-page">
-      <PageHeader title="Flow Explorer" showTopSourcesToggle>
+      <PageHeader
+        title="Flow Explorer"
+        showTopSourcesToggle
+        summary={
+          graph && graph.nodes.length > 0 && tableTotals ? (
+            <VolumeChicklets
+              countLabel="Flows"
+              count={tableTotals.flowCount}
+              inValue={tableTotals.inValue}
+              outValue={tableTotals.outValue}
+              unit={state.metric}
+            />
+          ) : undefined
+        }
+      >
         <Tooltip title="Refresh" placement="bottom">
           <CustomTooltipTrigger>
             <IconButton
@@ -155,12 +178,14 @@ export function FlowExplorerPage() {
             graph={graph}
             unit={state.metric}
             statusFilter={state.statusFilter}
+            sourceCategory={state.sourceCategory}
             timeRangeId={state.timeRangeId}
             initialSearchFilter={initialSearchFilterRef.current}
             onFilterChange={debouncedRefreshOnTextFilter}
             groupProductById={groupProductById}
             topSourcesEnabled={state.topSourcesEnabled}
             topSourcesCount={state.topSourcesCount}
+            onTotalsChange={handleTotalsChange}
           />
         )}
       </div>
