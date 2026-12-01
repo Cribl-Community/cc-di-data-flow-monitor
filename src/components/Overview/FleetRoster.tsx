@@ -145,8 +145,8 @@ export function FleetRoster({
           // Default direction ('asc') is worst-health-first, not alphabetical — matches Flow
           // Explorer's own default-sort bias, so the roster opens with whatever needs attention
           // at the top rather than requiring a click first.
-          const healthA = healthByWorkerId.get(a.id) ?? 'nodata';
-          const healthB = healthByWorkerId.get(b.id) ?? 'nodata';
+          const healthA = healthByWorkerId.get(a.id) ?? 'inert';
+          const healthB = healthByWorkerId.get(b.id) ?? 'inert';
           const rankDiff = (sortDir === 'asc' ? -1 : 1) * (HEALTH_RANK[healthA] - HEALTH_RANK[healthB]);
           if (rankDiff !== 0 && sortKey === 'name') return rankDiff;
           return sign * a.hostname.localeCompare(b.hostname);

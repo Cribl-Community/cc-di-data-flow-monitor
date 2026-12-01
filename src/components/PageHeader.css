@@ -41,6 +41,19 @@
   background: token('color.background.neutral.subtle');
 }
 
+/* The pending-work warning and the page's summary figures, pushed to the far end of the control row.
+   `margin-left: auto` on the group rather than on the warning itself, because the warning is absent
+   whenever nothing is pending — hanging the alignment off it would drop the figures back into the
+   flow the moment a deploy completed. The figures used to sit in a band of their own beneath this
+   row; folding them in gives that vertical space back to the canvas. `flex-wrap: wrap` on the parent
+   still lets the whole group drop to its own line when the filters need the width. */
+.control-bar-trailing {
+  display: flex;
+  align-items: center;
+  gap: token('spacing.md');
+  margin-left: auto;
+}
+
 .pill-select {
   height: token('dimension.component.md');
   padding: 0 token('spacing.lg') 0 token('spacing.md');

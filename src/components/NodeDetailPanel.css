@@ -4,13 +4,7 @@
   gap: token('spacing.lg');
 }
 
-.node-detail-header {
-  display: flex;
-  gap: token('spacing.md');
-  align-items: center;
-}
-
-/* Ledger direction: the drawer's own status word as plain bold text, matching the canvas card
+/* The drawer's own status word as plain bold text, matching the canvas card
    and rule-row convention — no filled Pill. `.default` foreground steps are built for text on a
    plain background (unlike `.solid`, tuned for white text on a fill), so this stays legible in
    both themes without a background at all. */
@@ -36,6 +30,10 @@
   color: token('color.foreground.neutral.default');
 }
 
+.node-detail-status--info {
+  color: token('color.foreground.info.default');
+}
+
 /* A section's own title `<Text as="p">` immediately followed by a value/status `<Text>` — without
    this, Capra's `Text` applies `all: unset` internally, which resets a `<p>`'s default `display:
    block` back to its CSS-initial value (`inline`), so the two run together on one line with no
@@ -50,87 +48,12 @@
   gap: token('spacing.xs');
 }
 
-.node-detail-dual-stats {
-  border-collapse: collapse;
-  font: token('typography.body.sm.normal');
-}
-
-.node-detail-dual-stats th,
-.node-detail-dual-stats td {
-  text-align: left;
-  padding: token('spacing.xs') token('spacing.lg') token('spacing.xs') 0;
-}
-
-.node-detail-dual-stats th {
-  font: token('typography.body.xs.normal');
-  color: token('color.foreground.subtle');
-  font-weight: 400;
-}
-
-/* Stats, not prose — same mono/tabular treatment as every other numeric figure app-wide (see
-   NodeCard.css's `.node-card-stat-value` for the full reasoning). Plain `<td>` elements, not
-   Capra `Text` components, so no specificity conflict here — no `!important` needed. */
-.node-detail-stat-value {
-  font-family: token('core.fontFamily.mono');
-  font-variant-numeric: tabular-nums;
-}
-
-.node-detail-trend {
-  display: flex;
-  flex-direction: column;
-  gap: token('spacing.xs');
-  color: token('color.foreground.accent.default');
-}
-
 .node-detail-table-scroll {
   overflow-x: auto;
 }
 
-.node-detail-rules-table {
-  width: 100%;
-  min-width: 480px;
-  border-collapse: collapse;
-  font: token('typography.body.sm.normal');
-  margin-top: token('spacing.sm');
-}
-
-/* Qualified with the table's own class, not a bare `.node-detail-source-time-cell` — matches
-   `.node-detail-rules-table th`/`td`'s own two-class specificity below, which would otherwise
-   silently win on source order alone (the same specificity pitfall this project has hit several
-   times before). */
-.node-detail-rules-table th.node-detail-source-time-cell,
-.node-detail-rules-table td.node-detail-source-time-cell {
-  text-align: right;
-}
-
-.node-detail-rules-table th,
-.node-detail-rules-table td {
-  text-align: left;
-  padding: token('spacing.sm');
-  border-bottom: token('border.default');
-}
-
-.node-detail-rules-table tr.is-disabled {
-  opacity: 0.5;
-}
-
 /* Each rule's own status becomes a colored left edge for *that row*, mirroring the canvas card's
    per-rule treatment — Routes has no single aggregate status to put on the table as a whole. */
-.node-detail-rules-table tbody tr {
-  border-left: 3px solid token('color.background.neutral.solid.default');
-}
-
-.node-detail-rules-table tbody tr td:first-child {
-  padding-left: token('spacing.sm');
-}
-
-/* The Status column — same text-only convention as `.node-detail-status`, so a row's status is
-   readable directly from the table instead of only a mouse-hover tooltip or the row's own color.
-   It's the table's last column, right-aligned to sit at the row's extreme right edge. */
-.node-detail-rules-table th:last-child,
-.node-detail-status-cell {
-  text-align: right;
-}
 
 .node-detail-status-cell {
   font-weight: 700;
@@ -156,64 +79,13 @@
   color: token('color.foreground.neutral.default');
 }
 
-/* Qualified with `tbody tr` to MATCH `.node-detail-rules-table tbody tr` above's specificity
-   (0,1,2) — at the lower 0,1,0 these had before, the base rule's neutral border-left always won
-   regardless of source order, since higher specificity beats declaration order. Same root cause
-   as the matching bug in NodeCard.css's canvas-card rows. */
-.node-detail-rules-table tbody tr.node-detail-rule-row--success {
-  border-left-color: token('color.background.success.solid.default');
-}
-
-.node-detail-rules-table tbody tr.node-detail-rule-row--warning {
-  border-left-color: token('color.background.warning.solid.default');
-}
-
-.node-detail-rules-table tbody tr.node-detail-rule-row--danger {
-  border-left-color: token('color.background.danger.solid.default');
-}
-
-.node-detail-rules-table tbody tr.node-detail-rule-row--default {
-  border-left-color: token('color.background.neutral.solid.default');
+.node-detail-status-cell--info {
+  color: token('color.foreground.info.default');
 }
 
 /* Cribl's own implicit "no rule claimed this" fallback (see `GraphNode.endRoute`'s own doc
    comment) — a hairline top border sets it apart from the real, user-configured rules above it,
    matching the canvas card's own identical treatment. */
-.node-detail-rules-table tbody tr.node-detail-rule-row--end-route td {
-  border-top: 1px solid token('color.border.neutral.subtle');
-  padding-top: token('spacing.sm');
-}
-
-.node-detail-rule-row--end-route .node-detail-name-cell em {
-  color: token('color.foreground.subtle');
-}
-
-.node-detail-functions-table {
-  width: 100%;
-  min-width: 360px;
-  border-collapse: collapse;
-  font: token('typography.body.sm.normal');
-  margin-top: token('spacing.sm');
-}
-
-.node-detail-functions-table th,
-.node-detail-functions-table td {
-  text-align: left;
-  padding: token('spacing.sm');
-  border-bottom: token('border.default');
-  vertical-align: top;
-}
-
-.node-detail-functions-table tr.is-disabled {
-  opacity: 0.5;
-}
-
-.node-detail-function-filter-cell,
-.node-detail-rule-filter {
-  font-family: token('core.fontFamily.mono');
-  color: token('color.foreground.subtle');
-  word-break: break-word;
-}
 
 /* The per-worker status table's own Detail cell: Cribl's own stable, human-written `message` on
    its own line, plus — when Cribl's response actually includes one — the real underlying failure
@@ -248,11 +120,6 @@
 /* The Name + Final pairing in the Rules table — Final sits immediately next to the name it
    belongs to, matching the canvas card's own row layout (see `.route-rule-final` in NodeCard.css
    for the full reasoning behind this exact treatment). */
-.node-detail-name-cell {
-  display: flex;
-  align-items: center;
-  gap: token('spacing.sm');
-}
 
 .node-detail-flag {
   font: token('typography.body.xs.normal');
@@ -275,15 +142,6 @@
 
 .node-detail-flag--disabled {
   color: token('color.foreground.neutral.default');
-}
-
-/* `.node-detail-functions-table td.node-detail-function-errors-cell` (class+element+class), not a
-   bare class — the base `.node-detail-functions-table td` rule above is already class+element
-   (0,1,1), which would outrank a plain `.node-detail-function-errors-cell` (0,1,0) regardless of
-   source order, the same specificity pitfall documented elsewhere in this app. */
-.node-detail-functions-table td.node-detail-function-errors-cell {
-  text-align: right;
-  white-space: nowrap;
 }
 
 .node-detail-function-errors-count {
@@ -525,4 +383,158 @@ button.node-detail-function-errors-count--danger {
 .node-detail-pq-health--danger {
   color: token('color.foreground.danger.default');
   font-weight: 600;
+}
+
+/* Collection runs (Collectors only) — a clickable run list plus the selected run's own task log.
+   Rows are selectable because the log below is per-run: the newest failure is preselected, but a
+   reader comparing a failed run against the last good one needs to switch between them. */
+.node-detail-run-row {
+  cursor: pointer;
+}
+
+.node-detail-run-row:hover {
+  background: token('color.background.neutral.hover');
+}
+
+.node-detail-run-row--selected {
+  background: token('color.background.info.subtle');
+}
+
+/* Warn/error lines in a task log. Uses the danger *surface* rather than the solid fill the status
+   dots use — this tints a whole table row, where a solid fill would overwhelm the text on it. */
+.node-detail-run-row--problem {
+  background: token('color.background.danger.surface');
+}
+
+.node-detail-run-log-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  margin-top: 12px;
+  margin-bottom: 6px;
+}
+
+/* The task log is the one table here that can genuinely run long (a failing collection logs a line
+   per retry), so it scrolls within the drawer rather than pushing every section below it away. */
+.node-detail-run-log {
+  max-height: 260px;
+  overflow-y: auto;
+}
+
+/* The `reason` on a failed task-log line — the actual diagnosis (an HTTP status, a connection
+   error) beneath the generic message. Monospace because it carries URLs, status codes and JSON
+   fragments that are easier to scan aligned, and allowed to wrap: truncating the one field that
+   says what actually went wrong would defeat the point of surfacing it. */
+.node-detail-run-reason {
+  margin-top: 2px;
+  font-family: token('core.fontFamily.mono');
+  font-size: token('core.fontSize.xs');
+  color: token('color.foreground.danger.default');
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+/* --- Collapsible sections -------------------------------------------------------------------
+   The heading itself is the toggle, so it has to shed every default button affordance and sit
+   flush where the plain `<span>` title used to, or converting these would visibly reflow the
+   drawer. */
+.node-detail-section-toggle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1;
+  min-width: 0;
+  padding: 0;
+  border: none;
+  background: none;
+  cursor: pointer;
+  text-align: left;
+  color: inherit;
+  font: inherit;
+}
+
+.node-detail-section-toggle:hover .node-detail-section-title {
+  color: token('color.foreground.neutral.strong');
+}
+
+/* Keyboard focus must stay visible — the heading is now a real control, and it is the only way to
+   collapse a section without a pointer. */
+.node-detail-section-toggle:focus-visible {
+  outline: 2px solid token('color.border.info.strong');
+  outline-offset: 2px;
+  border-radius: 2px;
+}
+
+.node-detail-section-chevron {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  color: token('color.foreground.neutral.default');
+}
+
+.node-detail-section-chevron svg {
+  width: 12px;
+  height: 12px;
+}
+
+/* A collapsed section keeps its heading but gives back the card's vertical space, which is the
+   entire point — the next section moves up into it. */
+.node-detail-section--collapsed {
+  margin-bottom: 4px;
+}
+
+/* Says *why* a section collapsed itself, so an auto-collapsed one doesn't read as the reader
+   having done it. Only shown while collapsed; expanding it makes the emptiness self-evident. */
+.node-detail-section-empty-hint {
+  flex: none;
+  font-size: token('core.fontSize.xs');
+  color: token('color.foreground.neutral.default');
+  font-style: italic;
+}
+
+.node-detail-panel-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 4px;
+  margin-bottom: 8px;
+}
+
+/* Square icon buttons, sized to the icon rather than to a word — the pair reads as one control.
+   The accessible name and the tooltip carry the meaning, since there is no visible label. */
+.node-detail-section-action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 1px solid token('color.border.neutral.default');
+  border-radius: 4px;
+  background: none;
+  cursor: pointer;
+  color: token('color.foreground.neutral.default');
+}
+
+.node-detail-section-action:hover {
+  background: token('color.background.neutral.hover');
+  color: token('color.foreground.neutral.strong');
+}
+
+/* Sized explicitly rather than left to inherit. The glyphs are `1em`, so without this they render
+   at whatever font-size the drawer happens to pass down (measured: 13.3px) instead of a deliberate
+   figure. 16px is what every other icon in a small action button across the app renders at —
+   `ArrowUpRightFromSquare`, `ReloadOutlined` and the sidebar's own hand-drawn pair — while 24px is
+   reserved for the main chrome nav. Colour needs no rule: the glyphs are `currentColor` and take
+   the button's own, which already matches the panel's other icons. */
+.node-detail-section-action svg {
+  width: 16px;
+  height: 16px;
+}
+
+/* The window-independent "last run failed" note, above the run list it cannot rely on. Same danger
+   foreground token as the card badge that mirrors it, so the two read as one signal in two places
+   rather than as two findings. */
+.node-detail-last-failure {
+  color: token('color.foreground.danger.default');
+  margin-bottom: token('spacing.sm');
 }

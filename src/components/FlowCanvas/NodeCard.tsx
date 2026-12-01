@@ -1,39 +1,29 @@
 import { forwardRef } from 'react';
 import { Text, IconButton, Tooltip } from '@capra/core';
-import { ArrowUpRightFromSquare, LinkOutlined, WarningOutlined } from '@capra/icons';
-import type { GraphNode, GroupProductFilter } from '../../lib/types';
+import { ArrowUpRightFromSquare, LinkOutlined, PushpinOutlined, PushpinSolid, WarningOutlined } from '@capra/icons';
+import type { GraphNode, GroupProductFilter, HealthStatus } from '../../lib/types';
 import { END_ROUTE_ID } from '../../lib/topology';
 import { HEALTH_APPEARANCE, HEALTH_LABEL } from '../../lib/health';
 import { formatMetric } from '../../lib/format';
+import { isSourceUnresolvedFilter } from '../../lib/routeConfigMatch';
 import type { ComponentStats } from '../../lib/topologyConfigOnlyMetrics';
 import type { FunctionErrorLogEntry } from '../../api/logs';
 import type { WorkerStatusRow } from '../../api/workers';
-import { healthFromWorkerRows } from '../../hooks/useWorkerStatus';
 import { FunctionErrorHover } from '../FunctionErrorHover';
 import { NodeCardWorkerAlertBadge } from './NodeCardWorkerAlertBadge';
+import { OP_STATUS_KINDS, cardValue, deriveNodeStatus, nodeTypeLine, routeBlockingRule } from './nodeStatus';
 import './NodeCard.css';
 import './FlowCanvas.css';
 
-// Only these three kinds have any real op-status signal to show at all (a real per-worker
-// connector status endpoint) — every other kind (Pipeline roles, Routes) stays the plain neutral
-// `node-card--default` it always has, since nothing here can ever confirm they're healthy or not.
-// Exported so `FlowCanvas.tsx` can use the identical set for its own "Unhealthy" status-filter
-// option, rather than a second, possibly-drifting copy of the same list.
-export const OP_STATUS_KINDS = new Set(['source', 'destination', 'outputRouter']);
-
-/** `in`/`out` on an Enabled card default to 0 rather than a blank/"n/a" — per explicit direction,
- *  the card's own compact headline always shows a number. (The drawer, opened by clicking the
- *  card, keeps its own more precise "n/a" for a genuine structural gap vs. a real, honest zero;
- *  this simpler card-level rule doesn't distinguish the two, by request.) */
-function cardValue(stats: ComponentStats | undefined, direction: 'in' | 'out', unit: 'events' | 'bytes'): number {
-  const key = `${direction}${unit === 'events' ? 'Events' : 'Bytes'}` as keyof ComponentStats;
-  const v = stats?.[key];
-  return typeof v === 'number' ? v : 0;
-}
-
-// Bytes are shown only on Source/Destination cards, as a small secondary line under each of their
-// events figures — every other kind is events-only now, no bytes anywhere on its card.
-const BYTES_KINDS = new Set(['source', 'destination']);
+// Bytes are shown only on the endpoint cards, as a small secondary line under each of their events
+// figures — every other kind is events-only, no bytes anywhere on its card.
+//
+// An Output Router counts as an endpoint here. It was left out while it had no byte figure of its
+// own worth showing: its numbers were rolled up from its targets' whole counters, which is traffic
+// reaching those Destinations by paths that never touched the router. Now that a router reports what
+// rules actually handed it (see `topology.ts`'s router block), it has a real attributed byte figure,
+// and omitting it was the only reason the card showed no bytes at all where its neighbours do.
+const BYTES_KINDS = new Set(['source', 'destination', 'outputRouter']);
 
 function reductionPct(inValue: number, outValue: number): number {
   return inValue > 0 ? ((inValue - outValue) / inValue) * 100 : 0;
@@ -47,13 +37,14 @@ export interface RuleLike {
   disabled?: boolean;
 }
 
-function connectorTypeOf(node: GraphNode): string | undefined {
-  if (node.kind !== 'source' && node.kind !== 'destination' && node.kind !== 'outputRouter') return undefined;
-  return (node.raw as { type?: string } | undefined)?.type;
-}
-
 export interface NodeCardProps {
   node: GraphNode;
+  /** Whether this component's path is pinned on the canvas. Drives the pin's own filled/outlined
+   *  icon and keeps it visible once set — an unpinned card only reveals its pin on hover. */
+  pinned?: boolean;
+  /** Pins or unpins this component. Absent means no pin is rendered at all, which is the case for
+   *  the Routes card: it has no attribution of its own to trace, so there is no path to keep. */
+  onTogglePin?: () => void;
   /** Opens the detail drawer for this node. Not called at all for a `routes` node — see
    *  `onSelectRule` below, which is what Routes uses instead (each rule row is its own component
    *  for this page's purposes, not the Routes card as a whole — it has no single in/out/attribution
@@ -97,7 +88,9 @@ export interface NodeCardProps {
    *  `NodeCard.css`). A rule id absent from this map (shouldn't normally happen) renders with no
    *  status class at all, the same plain neutral border the base `.route-rules-list li` rule
    *  already sets. */
-  ruleHealthStates?: Map<string, 'success' | 'default'>;
+  /** Each Route rule's own status, endRoute included under `END_ROUTE_ID` — see
+   *  `deriveRouteRuleStatuses`. Painted on the rule rows only; the Routes card itself has none. */
+  ruleHealthStates?: Map<string, HealthStatus>;
   /** Reports hover start/end up to `FlowCanvas`, which owns the actual highlight computation
    *  (it has the graph-wide metrics context; this component only ever reports "it's me/a specific
    *  rule" and renders whatever state comes back down). */
@@ -117,6 +110,8 @@ export interface NodeCardProps {
 export const NodeCard = forwardRef<HTMLDivElement, NodeCardProps>(function NodeCard(
   {
     node,
+    pinned,
+    onTogglePin,
     onSelect,
     onSelectRule,
     stats,
@@ -136,7 +131,7 @@ export const NodeCard = forwardRef<HTMLDivElement, NodeCardProps>(function NodeC
   },
   ref,
 ) {
-  const connectorType = connectorTypeOf(node);
+  const typeLine = nodeTypeLine(node);
   const routeTable = node.kind === 'routes' ? (node.raw as { routes: RuleLike[] } | undefined) : undefined;
   const isPipelineRole = node.kind === 'pipeline' || node.kind === 'prePipeline' || node.kind === 'postPipeline';
   const showBytes = BYTES_KINDS.has(node.kind);
@@ -152,20 +147,38 @@ export const NodeCard = forwardRef<HTMLDivElement, NodeCardProps>(function NodeC
   // such config field at all, so they're always Enabled (nothing can ever mark them otherwise).
   const enabled = !node.disabled;
 
-  // Real op-status, ported from the real Signal Path card's own per-worker escalation — the same
-  // `Green`/`Yellow`/`Red` signal already used for the drawer's Per-worker status table, now also
-  // driving the card's own left-border color. Pipeline-role cards have no per-worker connector
-  // status of their own (they aren't connectors), so they instead reuse the same `hasVolume`
-  // convention already established for Route rule rows: 'good' (green) once real, currently-
-  // observed traffic exists, 'nodata' (plain neutral) otherwise — real data, not config.
-  const hasRealVolume = inValue > 0 || outValue > 0;
-  const health = OP_STATUS_KINDS.has(node.kind) ? healthFromWorkerRows(workerRows) : isPipelineRole ? (hasRealVolume ? 'good' : 'nodata') : 'nodata';
-  const appearance = OP_STATUS_KINDS.has(node.kind) || isPipelineRole ? HEALTH_APPEARANCE[health] : 'default';
+
+  // The Routes card is a container for its rules and carries no status of its own — each rule row,
+  // endRoute included, has its own rail below. A rolled-up colour on the card repeated whatever one
+  // rule was saying, a second time and less precisely.
+  const isRoutes = node.kind === 'routes';
+  const health: HealthStatus | undefined = isRoutes ? undefined : deriveNodeStatus(node, stats, workerRows);
+
+  // Why a grey rule is grey. "Not in use" on its own invites the question this answers: an enabled
+  // `final` rule matching every event makes everything below it, and endRoute, unreachable.
+  const blockingRule = isRoutes ? routeBlockingRule(node) : undefined;
+  const ruleRowTitle = (status: HealthStatus, disabled: boolean | undefined, filter?: string) => {
+    // A content-based filter (`sourcetype=='x'`, a field test) names no Source, so config cannot say
+    // which Sources feed this rule — and the honest thing is to say so rather than draw a line from
+    // every Source to it. Live traffic attribution still can, and is shown when it exists.
+    const unresolved = isSourceUnresolvedFilter(filter)
+      ? `\n\nThis rule filters on event content, so its configuration cannot say which Sources feed it. Only observed traffic can, and no Source → rule line is drawn from config alone.`
+      : '';
+    if (status !== 'inert') return `${HEALTH_LABEL[status]}${unresolved}`;
+    if (disabled) return `${HEALTH_LABEL[status]} — disabled.${unresolved}`;
+    return blockingRule
+      ? `${HEALTH_LABEL[status]} — rule ${blockingRule.index} "${blockingRule.name}" matches every event and is Final, so nothing reaches this.${unresolved}`
+      : `${HEALTH_LABEL[status]}${unresolved}`;
+  };
 
   const clickable = node.kind !== 'routes' && Boolean(onSelect);
   const classNames = [
     'node-card',
-    `node-card--${appearance}`,
+    // Routes is a lane of individual rule boxes now, not a card holding rows. The container stays in
+    // the DOM because the canvas measures it to place the lane and anchor every edge to it, but it
+    // draws nothing itself.
+    isRoutes && 'node-card--bare',
+    health === undefined ? 'node-card--no-status' : `node-card--${HEALTH_APPEARANCE[health]}`,
     node.disabled && 'node-card--disabled',
     highlightState === 'highlighted' && 'node-card--highlighted',
     highlightState === 'dimmed' && 'node-card--dimmed',
@@ -180,7 +193,7 @@ export const NodeCard = forwardRef<HTMLDivElement, NodeCardProps>(function NodeC
       className={classNames}
       role="group"
       aria-label={`${node.label} — ${enabled ? 'Enabled' : 'Disabled'}`}
-      title={HEALTH_LABEL[health]}
+      title={health === undefined ? undefined : HEALTH_LABEL[health]}
       data-node-id={node.id}
       onMouseEnter={() => onNodeHoverStart?.(node.id)}
       onMouseLeave={() => onNodeHoverEnd?.()}
@@ -203,6 +216,43 @@ export const NodeCard = forwardRef<HTMLDivElement, NodeCardProps>(function NodeC
             order matches the real Signal Path card's own: processing-error badge, blocked/degraded
             worker badge, the Enabled/Disabled square, then the redirect icon last. */}
         <div className="node-card-top-actions">
+          {/* First in the group, and the only control here that changes the canvas rather than
+              describing this component. Hidden until the card is hovered (or the pin is set) so a
+              wall of cards doesn't read as a wall of buttons — see `.node-card-pin` in the CSS. */}
+          {onTogglePin && (
+            <button
+              type="button"
+              className={pinned ? 'node-card-pin is-pinned' : 'node-card-pin'}
+              data-pin-toggle={node.id}
+              aria-pressed={pinned ?? false}
+              aria-label={pinned ? `Unpin ${node.label}'s path` : `Pin ${node.label}'s path`}
+              title={pinned ? 'Unpin this path' : 'Keep this path drawn'}
+              onClick={(e) => {
+                // The whole card is a stretched link to the drawer; pinning must not open it.
+                e.stopPropagation();
+                e.preventDefault();
+                onTogglePin();
+              }}
+            >
+              {pinned ? <PushpinSolid /> : <PushpinOutlined />}
+            </button>
+          )}
+          {/* The window-independent "last run failed" badge — the agreed mitigation for the two
+              gaps the status model leaves open for Collectors. Run records expire with the job TTL
+              (~4h) and narrowing the time picker can drop every run out of the window, either of
+              which turns a real, ongoing failure into "no attempts visible", which the model reads
+              as idle (blue). This badge is driven by the newest run on record rather than by the
+              selected window, so the failure stays visible on the card even once the colour has
+              honestly gone back to blue. */}
+          {node.failureSummary && (
+            <span
+              className="node-card-last-failure-badge"
+              title={node.failureSummary}
+              aria-label={node.failureSummary}
+            >
+              <WarningOutlined />
+            </span>
+          )}
           {/* Real `pipe.err_events` — a genuine Function/processing error this Pipeline has thrown,
               distinct from an intentional volume drop, same reasoning the real Signal Path card
               uses for showing this as a badge rather than folding it into the stats area. */}
@@ -219,21 +269,11 @@ export const NodeCard = forwardRef<HTMLDivElement, NodeCardProps>(function NodeC
           {/* Ported from the real Destination card's own blocked/degraded badge — now also shown
               for Source/Output Router, since all three kinds have a real per-worker signal here. */}
           {OP_STATUS_KINDS.has(node.kind) && <NodeCardWorkerAlertBadge rows={workerRows} product={product} />}
-          {/* Enabled/Disabled, as a single letter in a colored square — same size as the redirect
-              icon beside it, same green/grey color coding the old text tag used. Routes itself has
-              no real `disabled` config field of its own (only its individual *rules* do — see each
-              rule row's own copy of this same square, below), so `enabled` here would always read
-              "E" regardless of anything real; skipped entirely for that one kind rather than show
-              a meaningless always-on state. */}
-          {node.kind !== 'routes' && (
-            <span
-              className={`node-card-status-square node-card-status-square--${enabled ? 'enabled' : 'disabled'}`}
-              title={enabled ? 'Enabled' : 'Disabled'}
-              aria-label={enabled ? 'Enabled' : 'Disabled'}
-            >
-              {enabled ? 'E' : 'D'}
-            </span>
-          )}
+          {/* No Enabled/Disabled square here any more. It was a green "E" on all but a handful of
+              components — a permanent square of card corner spent restating the overwhelmingly
+              common case, in the row that also has to hold the pin, the badges and the redirect.
+              Disabled is not lost: the card is dimmed (`.node-card--disabled`), its status reads
+              inert, and hovering it says so. */}
           {node.configPath && (
             <Tooltip title="Open in Cribl" placement="top">
               <IconButton
@@ -251,9 +291,9 @@ export const NodeCard = forwardRef<HTMLDivElement, NodeCardProps>(function NodeC
           )}
         </div>
       </div>
-      {connectorType && (
+      {typeLine && (
         <Text as="span" variant="body-xs-normal" color="subtle" FORCE__className="node-card-type">
-          {connectorType}
+          {typeLine}
         </Text>
       )}
       {chainGroupName && (
@@ -349,14 +389,18 @@ export const NodeCard = forwardRef<HTMLDivElement, NodeCardProps>(function NodeC
                 className={[
                   rule.disabled ? 'is-disabled' : undefined,
                   'route-rule-clickable',
-                  `route-rule-row--${ruleHealthStates?.get(rule.id) ?? 'default'}`,
+                  `route-rule-row--${ruleHealthStates ? HEALTH_APPEARANCE[ruleHealthStates.get(rule.id) ?? 'inert'] : 'default'}`,
                   ruleHighlightStates?.get(rule.id) === 'highlighted' && 'route-rule-highlighted',
                   ruleHighlightStates?.get(rule.id) === 'dimmed' && 'route-rule-dimmed',
+                  // Config cannot attribute this rule to any Source. Carried as a class so the
+                  // state is inspectable and styleable without changing this dense row's layout.
+                  isSourceUnresolvedFilter(rule.filter) && 'route-rule-source-unresolved',
                 ]
                   .filter(Boolean)
                   .join(' ')}
                 role="button"
                 tabIndex={0}
+                title={ruleRowTitle(ruleHealthStates?.get(rule.id) ?? 'inert', rule.disabled, rule.filter)}
                 onClick={() => onSelectRule?.(rule)}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter' || e.key === ' ') {
@@ -379,16 +423,11 @@ export const NodeCard = forwardRef<HTMLDivElement, NodeCardProps>(function NodeC
                       the square and Final adjacent and pushes the pair together to the row's own
                       far right edge, the same "wrap the whole right-aligned group" fix already used
                       for the top card's own actions row. */}
-                  <span className="route-rule-row-actions">
-                    <span
-                      className={`node-card-status-square node-card-status-square--${rule.disabled ? 'disabled' : 'enabled'}`}
-                      title={rule.disabled ? 'Disabled' : 'Enabled'}
-                      aria-label={rule.disabled ? 'Disabled' : 'Enabled'}
-                    >
-                      {rule.disabled ? 'D' : 'E'}
-                    </span>
-                    {rule.final && <span className="route-rule-final">Final</span>}
-                  </span>
+                  {/* The Enabled/Disabled square went with the card's own (see there). A disabled
+                      rule still reads as one: the row is dimmed (`.is-disabled`), its rail is
+                      inert, and its hover title says so. `Final` stays — that one is not the
+                      common case, and it changes what the rules below it do. */}
+                  <span className="route-rule-row-actions">{rule.final && <span className="route-rule-final">Final</span>}</span>
                 </div>
                 <span className="route-rule-filter">{rule.filter || 'true'}</span>
               </li>
@@ -396,7 +435,14 @@ export const NodeCard = forwardRef<HTMLDivElement, NodeCardProps>(function NodeC
           </ol>
           {node.endRoute && (!visibleRuleIds || visibleRuleIds.has(END_ROUTE_ID)) && (
             <ol className="route-rules-list route-rules-list--end-route">
-              <li data-rule-row-id={END_ROUTE_ID}>
+              {/* Carries its own status rail like a real rule row — green when Sources no `final`
+                  rule claimed are falling through to it, blue when none are, grey when an earlier
+                  catch-all makes it unreachable. Never the default Destination's colour. */}
+              <li
+                data-rule-row-id={END_ROUTE_ID}
+                className={`route-rule-row--${HEALTH_APPEARANCE[ruleHealthStates?.get(END_ROUTE_ID) ?? 'idle']}`}
+                title={ruleRowTitle(ruleHealthStates?.get(END_ROUTE_ID) ?? 'idle', false)}
+              >
                 <div className="route-rule-row-top">
                   <span className="route-rule-index route-rule-index--end-route" aria-hidden="true">
                     ↳
@@ -406,6 +452,19 @@ export const NodeCard = forwardRef<HTMLDivElement, NodeCardProps>(function NodeC
                 <span className="route-rule-filter">unrouted events → {node.endRoute.destinationLabel}</span>
               </li>
             </ol>
+          )}
+          {/* The card header is gone with the card (see `.node-card--bare`), and the lane's own
+              "ROUTES" title already names this lane — but the link into Cribl it used to carry is
+              still worth having, so it lands here as a quiet text link, the same shape the compact
+              canvas uses. */}
+          {node.configPath && (
+            <button
+              type="button"
+              className="route-open-in-cribl"
+              onClick={() => window.open(node.configPath, '_blank', 'noopener,noreferrer')}
+            >
+              Open routes table in Cribl
+            </button>
           )}
         </>
       )}

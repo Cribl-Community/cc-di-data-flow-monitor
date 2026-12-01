@@ -54,6 +54,37 @@ async function pathExists(filePath) {
 }
 
 /**
+ * Materialize the app layout at the repository root for Git-based installs.
+ * @param {string} [_versionOverride]
+ */
+export async function prepareGitPackLayout(_versionOverride = undefined) {
+  const rootDir = join(__dirname, '..');
+  const distDir = join(rootDir, 'dist');
+  const staticDir = join(rootDir, 'static');
+  const defaultDir = join(rootDir, 'default');
+
+  if (!(await pathExists(distDir))) {
+    throw new Error('dist folder not found. Run npm run build first.');
+  }
+
+  if (await pathExists(staticDir)) {
+    await rm(staticDir, { recursive: true, force: true });
+  }
+  await mkdir(staticDir, { recursive: true });
+  await mkdir(defaultDir, { recursive: true });
+  await cp(distDir, staticDir, { recursive: true });
+
+  const proxiesPath = join(rootDir, 'config', 'proxies.yml');
+  const policiesPath = join(rootDir, 'config', 'policies.yml');
+  if (await pathExists(proxiesPath)) {
+    await cp(proxiesPath, join(defaultDir, 'proxies.yml'));
+  }
+  if (await pathExists(policiesPath)) {
+    await cp(policiesPath, join(defaultDir, 'policies.yml'));
+  }
+}
+
+/**
  * @param {boolean} [dev]
  * @returns {Promise<{ closePromise: Promise<void>; stdout: import('node:stream').Readable }>}
  */
@@ -63,6 +94,8 @@ export async function createAppPack(dev = false) {
   const distDir = join(rootDir, 'dist');
   const proxiesPath = join(rootDir, 'config', 'proxies.yml');
   const policiesPath = join(rootDir, 'config', 'policies.yml');
+  const readmePath = join(rootDir, 'README.md');
+  const licensePath = join(rootDir, 'LICENSE');
 
   if (await pathExists(buildDir)) {
     await rm(buildDir, { recursive: true });
@@ -87,12 +120,24 @@ export async function createAppPack(dev = false) {
     await cp(policiesPath, join(buildDir, 'default', 'policies.yml'));
   }
 
+  // The README and LICENSE ship at the package root, beside the generated manifest. Nothing at
+  // runtime reads them; they are there so an installed or submitted artifact can explain itself
+  // without the repo, and so the licence the manifest names is actually present to be read — a
+  // declared `license` field with no text behind it is a claim, not a grant.
+  if (await pathExists(readmePath)) {
+    await cp(readmePath, join(buildDir, 'README.md'));
+  }
+
+  if (await pathExists(licensePath)) {
+    await cp(licensePath, join(buildDir, 'LICENSE'));
+  }
+
   const rootPackageJson = JSON.parse(
     await readFile(join(rootDir, 'package.json'), 'utf8')
   );
 
   const packageInfo = Object.fromEntries(
-    ['name', 'version', 'displayName', 'description', 'author', 'license', 'cribl']
+    ['name', 'version', 'displayName', 'description', 'author', 'email', 'tags', 'license', 'cribl']
       .filter((k) => rootPackageJson?.[k])
       .map((k) => [k, rootPackageJson[k]])
   );
@@ -120,6 +165,16 @@ export async function createAppPack(dev = false) {
     }
   );
 
+  // tar's stderr was piped and never read, so the one thing that explains a failure was thrown away
+  // — every problem surfaced as a bare "tar exited with code 1". An unread pipe can also fill and
+  // stall the child. Collected here and attached to the error instead.
+  let stderrText = '';
+  child.stderr.setEncoding('utf8');
+  child.stderr.on('data', (chunk) => {
+    // Bounded: a pathological run must not accumulate without limit.
+    if (stderrText.length < 8192) stderrText += chunk;
+  });
+
   const closePromise = new Promise((resolve, reject) => {
     let settled = false;
     const finish = async (/** @type {Error | null} */ err) => {
@@ -144,7 +199,9 @@ export async function createAppPack(dev = false) {
 
     child.once('close', (code) => {
       if (code !== 0) {
-        void finish(new Error(`tar exited with code ${code}`));
+        const detail = stderrText.trim();
+        void finish(new Error(`tar exited with code ${code}${detail ? `:
+${detail}` : ''}`));
         return;
       }
       void finish(null);

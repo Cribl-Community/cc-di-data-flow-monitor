@@ -4,10 +4,21 @@
    magic pixel values in two places that could silently drift apart. */
 .flow-explorer {
   --fe-col-count: 90px;
-  --fe-col-path: 110px;
-  --fe-col-trend: 110px;
-  --fe-col-num: 110px;
+  --fe-col-path: 170px;
+  /* Trimmed from 110px each when Status and Details arrived. Capping Flow freed most of the room
+     they needed, but not quite all of it: with the old widths the table's own floor landed at
+     1400px against the ~1307px a 1440px laptop actually offers, so it scrolled sideways on a
+     common screen. */
+  --fe-col-trend: 96px;
+  --fe-col-num: 92px;
   --fe-col-expand: 36px;
+  /* Flow is capped for the reason the rule further down explains: it is the only column with no
+     natural width, so uncapped it swallowed every spare pixel — measured at 905px on an 1800px
+     viewport, holding a name that fits in 300. Capping it is what frees the room Status and
+     Details need, rather than widening the table. */
+  --fe-col-flow: 280px;
+  --fe-col-flowstatus: 112px;
+  --fe-col-details: 260px;
   display: flex;
   flex-direction: column;
   gap: token('spacing.md');
@@ -59,40 +70,9 @@
   cursor: not-allowed;
 }
 
-
-/* Aggregated totals across whatever `rows` currently shows — tracks the search/status/Top-10
-   filters live rather than always summarizing the whole graph. `margin-left: auto` pushes the
-   whole group to the far right of the toolbar row, past Expand All, rather than a separate bar
-   underneath — each stat its own small bordered tile ("chicklet"), not one continuous bar. */
-.flow-explorer-chicklets {
-  display: flex;
-  align-items: stretch;
-  gap: token('spacing.sm');
-  margin-left: auto;
-}
-
-/* Fixed `width` (not `min-width`) so all 4 chicklets read as one uniform row of tiles regardless
-   of each one's own content length ("Total out"/"254K" is naturally longer than "Flows"/"3") —
-   `center`-aligned on both axes to match. Widened from 104px to fit the larger `metric-sm` value
-   text below without crowding. */
-.flow-explorer-chicklet {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 2px;
-  width: 128px;
-  padding: token('spacing.sm') token('spacing.md');
-  border: token('border.default');
-  border-radius: token('radius.md');
-  background: token('color.background.panel.solid');
-  text-align: center;
-}
-
-.flow-explorer-chicklet-label {
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
-}
+/* The summary tiles themselves now live in `VolumeChicklets.css` — Signal Path shows the same
+   figures, and one set of rules is what keeps the two pages looking like one product. Flow
+   Explorer's own placement (far right of the toolbar row, past Expand All) is declared there too. */
 
 .flow-explorer-search:focus-within {
   border-color: token('color.border.accent.strong');
@@ -204,7 +184,7 @@
 }
 
 .flow-explorer-row td.flow-explorer-col-status {
-  padding: token('spacing.sm');
+  padding: 3px token('spacing.sm');
 }
 
 .flow-explorer-col-num {
@@ -223,9 +203,20 @@
 
 .flow-explorer-col-path,
 .flow-explorer-col-trend {
-  width: var(--fe-col-path);
   padding: token('spacing.sm') token('spacing.md');
   text-align: left;
+}
+
+/* These two used to share one width variable, which was harmless while both held a ~100px glyph.
+   Widening Path for its stage-initial legend (150px of svg) silently widened Trend to match, so the
+   sparkline sat in a column nearly twice the width it needs — and the ~86px it wasted came straight
+   out of Details, the only column with no width of its own. They size independently now. */
+.flow-explorer-col-path {
+  width: var(--fe-col-path);
+}
+
+.flow-explorer-col-trend {
+  width: var(--fe-col-trend);
 }
 
 .flow-explorer-col-count {
@@ -240,6 +231,8 @@
    sortable. */
 th.flow-explorer-col-path,
 th.flow-explorer-col-trend,
+th.flow-explorer-col-flowstatus,
+th.flow-explorer-col-details,
 th.flow-explorer-col-count {
   padding: token('spacing.sm') token('spacing.md');
   font: token('typography.body.xs.semibold');
@@ -257,15 +250,140 @@ th.flow-explorer-col-count {
   background: token('color.background.neutral.subtle');
 }
 
-/* More vertical padding than the header/other tables in this app — with a Path glyph and a Trend
-   sparkline both living in this row, the original `spacing.sm` padding read as visually cramped,
-   and `spacing.md` alone (the first bump) still read a bit busy, so this went a step further
-   still. No matching token between `spacing.md` (8px) and `spacing.lg` (16px), so this is an
-   explicit value rather than a token. */
+/* This padding and the status pill are what set the row's 41px height; the Path glyph and Trend
+   sparkline are only 20px tall, so nothing is cropped or hidden to get there. Two alternative row
+   shapes have been tried and removed — a roomier 14px one, and a 23px single-line ledger that
+   dropped the drilldown. Both were spacing dressed up as a choice, and the second cost the chain,
+   which is the reason to open a row at all. */
 .flow-explorer-row td {
-  padding: 14px token('spacing.md');
+  padding: 3px token('spacing.md');
   border-bottom: token('border.default');
   vertical-align: middle;
+}
+
+/* Mono, uppercase and letter-spaced column labels, applied to the sortable headers (which are
+   `<button>`s) and the plain-text ones alike, so the whole header row reads as one set. */
+/* One label treatment for every header, sortable or not. Measured before this change: a sortable
+   header's text lives inside its own `<button>` box (top 272, bottom 290) while a plain header's text
+   sits directly in the cell (top 267, bottom 291), so the two sets of labels never shared a baseline
+   and the row read as slightly ragged. The padding now belongs to the cell in both cases, and the
+   button contributes none of its own, which is what puts every label in the same box. */
+
+/* The "via <pipeline>" sub-line is the one piece of content this style gives up for its height, and
+   it is not lost: the cell carries the same sentence as its tooltip (one shared `flowSubText`), and
+   the expanded chain — which works identically in both styles — names every hop outright. */
+
+/* `!important` for exactly the reason `.flow-explorer-mono` documents below: Capra's `Text` sets a
+   `font` shorthand at equal specificity, which would otherwise win over a plain `font-size`. */
+
+/* A rule name rather than a count: left-aligned like the other text column, and clipped rather than
+   wrapped, since the row is one line tall. The cell's tooltip carries the full list. */
+
+/* Both glyphs are inline SVGs, so they sit on the text baseline and reserve descender space under
+   themselves — enough to push a 20px glyph past a 23px line. `display: block` removes it. */
+
+/* Status and Details — the pair that stands in for the drilldown this style drops. Status is one
+   word, so it is narrow and fixed; Details takes the sentence and is left unconstrained, making it
+   the column that absorbs whatever width the table has spare. Both clip rather than wrap, like every
+   other cell on a one-line row, and Details carries the full sentence as its tooltip. */
+/* Reduction is right-aligned, so its digits end hard against this column — measured, Reduction's
+   cell ended at 1132 and Status began at 1132, with nothing between them. The gap belongs to Status
+   on both the header and every row, so the separation reads down the whole column rather than only
+   across the header. The column is widened by the same amount so "Processing" still fits. */
+.flow-explorer-col-flowstatus {
+  width: var(--fe-col-flowstatus);
+  text-align: left;
+}
+
+th.flow-explorer-col-flowstatus,
+td.flow-explorer-col-flowstatus {
+  padding-left: token('spacing.xl');
+}
+
+td.flow-explorer-col-flowstatus {
+  max-width: var(--fe-col-flowstatus);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Bounded on both sides. `min-width` alone was only half the fix: with no cap the cell grew to its
+   longest sentence's intrinsic width (806px measured), which pushed the table to 1615px and made it
+   scroll sideways on any normal screen — trading an empty column for an unusable one. */
+.flow-explorer-col-details {
+  text-align: left;
+  width: var(--fe-col-details);
+  min-width: var(--fe-col-details);
+}
+
+/* `max-width: 0` was the bug behind "the Details column is empty": it tells the browser this cell may
+   be as narrow as it likes, so once every other column had taken its fixed width, Details got only
+   the remainder — 530px at 1800px wide, but 53px at 1280px, where the text is still in the DOM and
+   clipped to nothing. A column that silently disappears on a laptop is worse than one that makes the
+   table scroll, so it now has a real minimum and the table has a minimum of its own (below), letting
+   `.flow-explorer-scroll`'s existing horizontal overflow do the rest. */
+td.flow-explorer-col-details {
+  max-width: var(--fe-col-details);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  /* One line, clipped. Without this a long fault wrapped to four lines and made that one row three
+     times the height of its neighbours — which reads as the table breaking rather than as one row
+     having more to say. The cell's `title` already carries the whole message, Cribl's own wording
+     and the derived explanation both. */
+  white-space: nowrap;
+}
+
+/* The sum of the fixed columns plus Details' minimum. Below this the table scrolls sideways rather
+   than starving whichever column has the least claim on the space. */
+.flow-explorer-table {
+  min-width: 1300px;
+}
+
+/* The Flow column is the only one with no natural width of its own, so without a cap it absorbed
+   every spare pixel in the table and left the columns after it crowded against the right edge —
+   most visible in this style, where dropping the drilldown freed a lot of width. Capping it hands
+   that space to Details instead, which is the column that can actually use it. */
+td.flow-explorer-col-flow,
+th.flow-explorer-col-flow {
+  width: var(--fe-col-flow);
+  max-width: var(--fe-col-flow);
+  overflow: hidden;
+}
+
+.flow-explorer-flow-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* The Status word carries its own status colour, the same five-state language as the dot beside it
+   and every other view: red Error, amber Warning, green Processing, blue Idle, grey Not-in-use. An
+   earlier version tinted only the two problem states and left the rest subtle, on the reasoning that
+   the dot already says it — per direct direction the whole column is coloured instead, which makes
+   the column readable straight down on its own rather than only in company with the dot.
+
+   Grey stays grey for `inert`: under the status model blue means "quiet, and we can say why" while
+   grey means "not in use", and both render the word "Idle" here — so the colour is what tells those
+   two apart, exactly as it does on the dot.
+
+   `!important` because Capra's `Text` sets its own colour at equal specificity. */
+.flow-explorer-flow-status {
+  color: token('color.foreground.subtle') !important;
+}
+
+.flow-explorer-flow-status--danger {
+  color: token('color.foreground.danger.default') !important;
+}
+
+.flow-explorer-flow-status--warning {
+  color: token('color.foreground.warning.default') !important;
+}
+
+.flow-explorer-flow-status--success {
+  color: token('color.foreground.success.default') !important;
+}
+
+.flow-explorer-flow-status--info {
+  color: token('color.foreground.info.default') !important;
 }
 
 /* A small neutral-grey pill around the dot, matching the reference mockup exactly — the pill's
@@ -276,8 +394,8 @@ th.flow-explorer-col-count {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 28px;
-  height: 28px;
+  width: 18px;
+  height: 18px;
   border-radius: token('radius.full');
   background: token('color.background.neutral.default');
   vertical-align: middle;
@@ -285,8 +403,8 @@ th.flow-explorer-col-count {
 
 .flow-explorer-status-dot {
   display: inline-block;
-  width: 10px;
-  height: 10px;
+  width: 8px;
+  height: 8px;
   border-radius: 50%;
 }
 
@@ -306,15 +424,30 @@ th.flow-explorer-col-count {
   background: token('color.background.neutral.solid.default');
 }
 
+/* `idle` — a Source that runs on a schedule and is simply between runs. Deliberately its
+   own hue rather than reusing neutral grey: grey means "no data, and we can't say why",
+   and the entire point of this status is that we *can* say why. See `HEALTH_APPEARANCE`. */
+.flow-explorer-status-dot--info {
+  background: token('color.background.info.solid.default');
+}
+
 /* Capra's `Text` resets `display` to `inline` internally (see the same issue documented on
    `.settings-page-label`) — this `<td>` needs to be the flex container itself so the name and
    subtitle stack instead of running together on one line. */
 td.flow-explorer-col-flow {
+  text-align: left;
+  width: auto;
+}
+
+/* Capra's `Text` resets `display` to `inline`, so the name and subtitle need a flex container to
+   stack instead of running together. That container is this div and not the `<td>` itself: a cell
+   with `display: flex` is no longer a table cell, so it stops filling its column and the gap it
+   leaves has nothing to paint the row's bottom border with. */
+.flow-explorer-flow-cell {
   display: flex;
   flex-direction: column;
   gap: 2px;
-  text-align: left;
-  width: auto;
+  min-width: 0;
 }
 
 /* Stats only, not the whole page — per the app-wide typography direction, numbers get the
@@ -449,108 +582,138 @@ td.flow-explorer-col-flow {
 /* Bigger, more spaced-out boxes and thicker connectors than the compact per-row `PathGlyph` —
    this is the "zoomed in" detail view, not the at-a-glance summary, and the reference mockup's
    own expanded diagram is noticeably larger/bolder than its own Path column glyph too. */
-.flow-explorer-path {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 0;
+/* The chips, on a grid: one column per stage, one row per contributing rule, and a fixed slot
+   between every pair of chip columns for the line that joins them. A shared stage spans every
+   row (`grid-row: 1 / -1` on its cell) and sits centred against them, which is what lets one
+   line leave it and fan out to each rule. The columns and rows are sized from `ExpandedPath.tsx`
+   rather than here, because the connectors are placed from those same numbers — see its own
+   `ROW_H`/`ROW_GAP`/`LINK_W`. */
+/* The chain can be wider than the cell on a narrow window — six stages at the chip cap plus their
+   slots is about 1610px, against roughly 1274px of cell at a 1280px viewport. It scrolls rather
+   than wrapping: a wrapped chain would put a stage on a second line with its connector still
+   pointing along the first. `.flow-explorer-expand-anim-inner` clips (it has to, for the open and
+   close height animation), so the scroll has to be inside that, not left to the table. */
+.flow-explorer-path-scroll {
+  overflow-x: auto;
 }
 
-/* The Destination-side blocked-worker badge (see `WorkerAlertBadge.tsx`) sits at the chain's right
-   edge, right where the Destination box is — "on the right of the flow," per explicit direction —
-   renders nothing when there's no real per-worker alert for that Destination, so this margin only
-   ever applies when the badge is actually present. The Source-side badge is the mirror case at the
-   chain's *left* edge, right before the SRC box — same real per-worker signal
-   (`useSourceWorkerAlerts`), same "renders nothing when there's no real alert" behavior. Both sit
-   inside an always-present `.flow-explorer-path-badge--{src,dest}` wrapper span (empty and
-   zero-size when the badge itself renders nothing) rather than relying on `:first-child`/
-   `:last-child` — since either badge alone can end up as *both* the first and last `.worker-alert`
-   in the DOM when the other side has no alert, a position-based selector can't reliably tell which
-   side is which. */
-.flow-explorer-path-badge--src .worker-alert {
-  margin-right: token('spacing.sm');
-}
-
-.flow-explorer-path-badge--dest .worker-alert {
-  margin-left: token('spacing.sm');
-}
-
-.flow-explorer-path-step {
-  display: flex;
+.flow-explorer-path-grid {
+  display: grid;
+  /* `stretch`, not `start`: where two rules share a column their chips are different widths, and a
+     left-aligned narrow one left a gap between itself and the line leaving its column. Filling the
+     column closes that and lines the fork up as columns, which is what it is. */
+  justify-items: stretch;
   align-items: center;
 }
 
-/* A fixed `width`/`height` (not `min-`) so every box in the chain reads as the same size
-   regardless of how long its label is — a long Pipeline id no longer stretches its own box
-   wider than its neighbors. Column layout so the small stage tag (SRC/PRE/ROUTES/PIPE/POST/DEST)
-   sits above the name instead of sharing its line. `radius.xl`, not `radius.lg` — bumped a step
-   per explicit feedback that these boxes should read more rounded. */
+.flow-explorer-path-cell {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+
+/* The chip fills its cell, which the grid has already stretched to the column. Without this the box
+   keeps its own content width and a narrow chip sharing a column with a wide one sits short of the
+   line leaving that column. */
+.flow-explorer-path-cell .flow-explorer-path-box {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+/* A connector's slot. `stretch`, so the svg inside it is exactly as tall as the rows it spans:
+   that is what makes a fan-out's normalised coordinates land on each branch's real centre
+   without anything being measured. */
+.flow-explorer-path-link-cell {
+  display: flex;
+  align-self: stretch;
+  min-width: 0;
+}
+
+.flow-explorer-path-link {
+  display: block;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+  pointer-events: none;
+}
+
+/* Half the weight the old fixed bars carried — at chip scale a 3px line read as a block between
+   two chips rather than as a line joining them. `non-scaling-stroke` in the markup is what holds
+   it to 1.5 through the slot's own horizontal stretch. Its colour is shared with the row's own
+   glyph, below: one rule, so the line into a blocked Destination is the same colour whether you
+   are reading the collapsed row or the chain under it. */
+.flow-explorer-path-wire {
+  stroke-width: 1.5;
+}
+
+/* The rule a caption belongs to, in place of the ordinal that used to tie it to a marker on the
+   chain. Same words as the chip its branch starts from. */
+.flow-explorer-path-branch-name {
+  font: token('typography.body.xs.semibold');
+  color: token('color.foreground.info.default');
+}
+
+/* One chip per stage: the component's name, with a status rail down the left.
+   Replaces the fixed 116x56 boxes, which cost 137px of height for a two-rule flow and left most of
+   the panel's 1641px unused.
+
+   Sized to content rather than fixed, so a short name takes a short chip; capped so one long
+   Pipeline id cannot push the chain off the panel. The rail is Signal Path's own treatment — 3px,
+   the same `color.foreground.*.default` tokens its chips and rule rows use — so one component reads
+   the same on either page.
+
+   Each stage's own throughput is in the chip's `title`, not on its face: a six-stage chain with
+   figures on every chip became a wall of digits, and the flow's own In/Out/Reduction is already on
+   the row directly above. */
 .flow-explorer-path-box {
   display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 2px;
-  width: 116px;
-  height: 56px;
-  padding: token('spacing.xs') token('spacing.sm');
-  border-radius: token('radius.xl');
-  border: 2px solid;
+  align-items: stretch;
+  min-height: 30px;
+  max-width: 240px;
+  border-radius: token('radius.md');
+  border: 1px solid token('color.border.neutral.subtle');
   background: token('color.background.panel.solid');
-  text-align: center;
+  overflow: hidden;
   flex-shrink: 0;
 }
 
-.flow-explorer-path-box-kind {
-  font: token('typography.body.xs.semibold');
-  letter-spacing: 0.06em;
-  color: token('color.foreground.subtle');
+.flow-explorer-path-box-rail {
+  width: 3px;
+  flex: none;
+  align-self: stretch;
+  background: token('color.foreground.neutral.default');
 }
 
 .flow-explorer-path-box-label {
-  display: block;
+  display: flex;
+  align-items: center;
   max-width: 100%;
+  /* `spacing.md` (8px), not `sm` (4px): at 4px the name sat almost against the chip's own border on
+     both sides, and against the status rail on the left. */
+  padding: 0 token('spacing.md');
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.flow-explorer-path-box--success {
-  border-color: token('color.background.success.solid.default');
+.flow-explorer-path-box--success .flow-explorer-path-box-rail {
+  background: token('color.foreground.success.default');
 }
 
-.flow-explorer-path-box--warning {
-  border-color: token('color.background.warning.solid.default');
+.flow-explorer-path-box--warning .flow-explorer-path-box-rail {
+  background: token('color.foreground.warning.default');
 }
 
-.flow-explorer-path-box--danger {
-  border-color: token('color.background.danger.solid.default');
+.flow-explorer-path-box--danger .flow-explorer-path-box-rail {
+  background: token('color.foreground.danger.default');
 }
 
-.flow-explorer-path-box--default {
-  border-color: token('color.background.neutral.solid.default');
+.flow-explorer-path-box--default .flow-explorer-path-box-rail {
+  background: token('color.foreground.neutral.default');
 }
 
-.flow-explorer-path-connector {
-  width: 48px;
-  height: 4px;
-  flex-shrink: 0;
-}
-
-.flow-explorer-path-connector--success {
-  background: token('color.background.success.solid.default');
-}
-
-.flow-explorer-path-connector--warning {
-  background: token('color.background.warning.solid.default');
-}
-
-.flow-explorer-path-connector--danger {
-  background: token('color.background.danger.solid.default');
-}
-
-.flow-explorer-path-connector--default {
-  background: token('color.background.neutral.solid.default');
+.flow-explorer-path-box--info .flow-explorer-path-box-rail {
+  background: token('color.foreground.info.default');
 }
 
 .flow-explorer-empty-row td {
@@ -562,20 +725,62 @@ td.flow-explorer-col-flow {
   stroke-width: 2;
 }
 
-.flow-explorer-path-glyph-line--success {
-  stroke: token('color.background.success.solid.default');
+/* The Path column's heading — stage initials sitting at their own dots' x positions. Deliberately
+   smaller and lighter than a normal column label: it is a legend for the row below it, not a title
+   competing with the other headings. */
+.flow-explorer-path-glyph-header-label {
+  fill: token('color.foreground.subtle');
+  font-family: token('core.fontFamily.mono');
+  font-size: 7.5px;
+  letter-spacing: 0.02em;
 }
 
-.flow-explorer-path-glyph-line--warning {
-  stroke: token('color.background.warning.solid.default');
+/* The legend is an svg, so it has no text baseline of its own to share with the other labels.
+   `vertical-align: bottom` on the cell was an attempt at that and left it sitting ~6px off everything
+   else; `display: block` inside a middle-aligned cell centres it with them instead. */
+.flow-explorer-path-glyph-header {
+  display: block;
 }
 
-.flow-explorer-path-glyph-line--danger {
-  stroke: token('color.background.danger.solid.default');
-}
+/* ONE colour rule for every line that joins two components in Flow Explorer — the glyph's own
+   segments in the collapsed row, and the drilldown's connectors under it. Written as grouped
+   selectors rather than two sets, because the two drifting apart is a real bug this file has
+   already had once: the glyph drew success as rgb(48,164,108) while the chain drew it as
+   rgb(12,163,12), so a row that agreed with its own drilldown about the status still disagreed
+   about the colour.
 
+   A link carries its own status, in the same five-state language as everything else. A version of
+   this drew every working link in a quiet neutral so that a fault would be the only colour on the
+   chain; per direct direction that is reverted — a flow that is moving should look like it is
+   moving, and the line is most of what a reader is following.
+
+   Colours come from `color.foreground.*`, the family the chips' rails, the glyph's dots and Signal
+   Path's own cards all use, so one status is one colour wherever it is drawn. */
+.flow-explorer-path-wire,
+.flow-explorer-path-wire--default,
+.flow-explorer-path-glyph-line,
 .flow-explorer-path-glyph-line--default {
-  stroke: token('color.background.neutral.solid.default');
+  stroke: token('color.foreground.neutral.default');
+}
+
+.flow-explorer-path-wire--success,
+.flow-explorer-path-glyph-line--success {
+  stroke: token('color.foreground.success.default');
+}
+
+.flow-explorer-path-wire--info,
+.flow-explorer-path-glyph-line--info {
+  stroke: token('color.foreground.info.default');
+}
+
+.flow-explorer-path-wire--warning,
+.flow-explorer-path-glyph-line--warning {
+  stroke: token('color.foreground.warning.default');
+}
+
+.flow-explorer-path-wire--danger,
+.flow-explorer-path-glyph-line--danger {
+  stroke: token('color.foreground.danger.default');
 }
 
 /* Hollow rings (light fill + colored stroke), not solid filled dots — matches the reference
@@ -586,19 +791,23 @@ td.flow-explorer-col-flow {
 }
 
 .flow-explorer-path-glyph-dot--success {
-  stroke: token('color.background.success.solid.default');
+  stroke: token('color.foreground.success.default');
 }
 
 .flow-explorer-path-glyph-dot--warning {
-  stroke: token('color.background.warning.solid.default');
+  stroke: token('color.foreground.warning.default');
 }
 
 .flow-explorer-path-glyph-dot--danger {
-  stroke: token('color.background.danger.solid.default');
+  stroke: token('color.foreground.danger.default');
 }
 
 .flow-explorer-path-glyph-dot--default {
-  stroke: token('color.background.neutral.solid.default');
+  stroke: token('color.foreground.neutral.default');
+}
+
+.flow-explorer-path-glyph-dot--info {
+  stroke: token('color.foreground.info.default');
 }
 
 .flow-explorer-sparkline-line--success {
@@ -617,6 +826,10 @@ td.flow-explorer-col-flow {
   stroke: token('color.background.neutral.solid.default');
 }
 
+.flow-explorer-sparkline-line--info {
+  stroke: token('color.background.info.solid.default');
+}
+
 .flow-explorer-sparkline-line {
   stroke-width: 1.5;
 }
@@ -628,11 +841,14 @@ td.flow-explorer-col-flow {
 
 /* --- Multi-flow breakdown (more than one Route rule sharing a Source+Destination pair) --- */
 
+/* Now holds one caption per contributing rule, each led by the same ordinal its branch carries,
+   rather than a stack of whole per-rule chains. */
 .flow-explorer-individual-flows {
   display: flex;
   flex-direction: column;
-  gap: token('spacing.md');
-  padding-top: token('spacing.md');
+  gap: token('spacing.xs');
+  padding-top: token('spacing.sm');
+  margin-top: token('spacing.sm');
   border-top: token('border.default');
 }
 
@@ -653,40 +869,3 @@ td.flow-explorer-col-flow {
    drift right by that same 36px. `column-gap: 0` for the same reason — the real table's `<td>`s
    are directly adjacent with no gap between them; introducing one here breaks the "same widths
    reproduce the same on-screen positions" premise this whole layout depends on. */
-/* `margin-left`/`margin-right` cancel exactly the container's own left/right padding
-   (`.flow-explorer-expand-content`'s `spacing.md`/`spacing.lg`, see above) — that padding is
-   correct for FlowChain/the caption (it's what gives them their own "start at the row label's
-   indent" position), but for *this* grid it would otherwise eat into the space the width math
-   below depends on: the grid's content-box needs to equal the *real* combined width of the 8
-   spanned columns exactly (guaranteed by colSpan, regardless of viewport) for `1fr` to land on
-   the same width the real Flow column has. Pulling the padding back out via negative margins,
-   then reintroducing just the Flow column's own left inset on `.flow-explorer-individual-flow-
-   name` and the num columns' own right inset on `.flow-explorer-individual-flow-num` below,
-   reproduces each real cell's own padding individually instead of one lump container padding. */
-.flow-explorer-individual-flow-header {
-  display: grid;
-  grid-template-columns:
-    1fr
-    calc(var(--fe-col-count) + var(--fe-col-path) + var(--fe-col-trend))
-    var(--fe-col-num)
-    var(--fe-col-num)
-    var(--fe-col-num)
-    var(--fe-col-expand);
-  align-items: center;
-  column-gap: 0;
-  margin-left: calc(-1 * token('spacing.md'));
-  margin-right: calc(-1 * token('spacing.lg'));
-}
-
-.flow-explorer-individual-flow-name {
-  display: flex;
-  align-items: center;
-  gap: token('spacing.sm');
-  min-width: 0;
-  padding-left: token('spacing.md');
-}
-
-.flow-explorer-individual-flow-num {
-  padding-right: token('spacing.md');
-  text-align: right;
-}

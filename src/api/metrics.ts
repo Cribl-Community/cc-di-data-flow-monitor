@@ -1,4 +1,5 @@
 import { api } from './client';
+import { normalizeInputDimension } from './collectors';
 import type { VolumeUnit } from '../lib/types';
 
 // POST /system/metrics/query and /system/metrics/enum are Leader-level and unprefixed — group
@@ -96,13 +97,17 @@ export async function fetchEndpointVolumeTotals(opts: {
 
   const out: Record<string, NodeVolumeTotals> = {};
   for (const row of res.results) {
-    const key = row[splitBy];
-    if (typeof key !== 'string') continue;
-    out[key] = {
-      in: Number(row.in ?? 0),
-      out: Number(row.out ?? 0),
-      dropped: Number(row.dropped ?? 0),
-    };
+    const rawKey = row[splitBy];
+    if (typeof rawKey !== 'string') continue;
+    // Accumulated, never assigned: `normalizeInputDimension` deliberately folds a Collector's
+    // ad-hoc run rows onto its scheduled-run key (see its own doc comment), so two or more result
+    // rows can legitimately collapse onto one key here. Overwriting would silently keep only
+    // whichever row Cribl happened to return last.
+    const key = splitBy === 'input' ? normalizeInputDimension(rawKey) : rawKey;
+    const acc = (out[key] ??= { in: 0, out: 0, dropped: 0 });
+    acc.in += Number(row.in ?? 0);
+    acc.out += Number(row.out ?? 0);
+    acc.dropped += Number(row.dropped ?? 0);
   }
   return out;
 }
@@ -211,9 +216,124 @@ export async function fetchRouteSourceBreakdown(opts: {
     if (typeof routeId !== 'string' || typeof sourceId !== 'string') continue;
     const v = Number(row.v ?? 0);
     if (v <= 0) continue;
-    (out[routeId] ??= {})[sourceId] = v;
+    // Normalized and accumulated for the same reason as `fetchEndpointVolumeTotals` above, though
+    // defensively rather than from an observed case: every Collector row seen live at *this*
+    // (Route) level carried the bare job id, and only the `total.*` boundary counters were
+    // observed splitting a Collector across a run-id key. Applying it here anyway costs nothing
+    // (a no-op on every key that isn't a run id) and means route attribution can't silently drop a
+    // Collector's traffic if Cribl tags it the same way here in another version or trigger mode.
+    const key = normalizeInputDimension(sourceId);
+    const bucket = (out[routeId] ??= {});
+    bucket[key] = (bucket[key] ?? 0) + v;
   }
   return out;
+}
+
+/** The attribution horizon: ask for far more history than any store is likely to hold and take
+ *  whatever comes back, exactly as `fetchArrivalHistory` does. Retention is a deployment property,
+ *  and an org that keeps more should get better attribution without a code change. */
+const ATTRIBUTION_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
+
+/**
+ * *Which* Sources feed *which* Route rules — attribution, asked over the widest window the metrics
+ * store holds, and deliberately separated from how much they carried.
+ *
+ * `route.in_events` split by route+input is the only per-Source-per-Destination attribution Cribl
+ * exposes, so both graph builders read it for two different questions at once: the key set answers
+ * "does this Source feed this rule", and the values answer "how much". Those questions have
+ * different natural horizons, and tying them together meant the *structure* of the graph changed
+ * with the top bar's time range: a Source that sent nothing in the last 15 minutes vanished from
+ * the breakdown entirely, so its rule attribution, its edges and its Flow Explorer row disappeared
+ * with it — the app reading silence as "not connected", which is the one inference it refuses to
+ * make everywhere else.
+ *
+ * Volume still comes from the selected window and always will. Only the key set comes from here, so
+ * a quiet pair keeps its place in the topology and honestly reports zero for the window in view.
+ *
+ * The horizon is a ceiling, not a promise: this org retains roughly 1.7 days of per-Source data
+ * (see `fetchArrivalHistory`), so a pair idle longer than retention still falls out. That residual
+ * is what a KV-store accumulator would close, and is tracked as its own later phase.
+ */
+export async function fetchRouteSourceAttribution(opts: { groupId: string; now?: number }): Promise<Record<string, Record<string, number>>> {
+  const now = opts.now ?? Date.now();
+  // Events only. Presence is presence — a second query in bytes would name exactly the same pairs.
+  return fetchRouteSourceBreakdown({ groupId: opts.groupId, unit: 'events', earliest: now - ATTRIBUTION_WINDOW_MS, latest: now });
+}
+
+/**
+ * Per-Source arrival history: which time buckets each Source actually delivered events in, over
+ * as much history as the metrics store retains. One query for the whole Worker Group, not one per
+ * Source.
+ *
+ * This is the evidence base for idle/overdue detection (`lib/sourceCadence.ts`), and it's
+ * deliberately independent of the top bar's selected time range. That separation is the whole
+ * point: "is this Source flowing right now" (the top bar's question, correctly answered over
+ * minutes or hours) and "has this Source missed its rhythm" are different questions over different
+ * horizons, and answering the second one by widening the first would wreck it — a continuously-
+ * receiving Source that died six days ago would still show volume across a 7-day window and read
+ * healthy.
+ *
+ * **Retention is the hard limit here, and it is short.** Confirmed live against the test org:
+ * per-Source metrics retain roughly 1.7 days, and that is not a query artifact — 7d, 30d, 90d and
+ * 365d requests all return the same ~40 hours, for both `total.in_events` and `total.in_bytes`,
+ * and no metrics namespace retains longer (`full-fidelity` and `billing` returned nothing for this
+ * split; `data_insights` isn't a valid namespace). So a cadence slower than about a day cannot be
+ * verified from metrics at all, however precisely it's declared. Callers must treat that as
+ * "can't verify" rather than "overdue" — see `assessCadence`.
+ *
+ * Always events, never the selected unit: a Source with real events but a genuine gap in its own
+ * bytes series is a confirmed real case in this org (see `hasRealSourceBytes` in `lib/topology.ts`)
+ * and must not read as "never arrived" just because Bytes happens to be selected.
+ */
+export interface ArrivalHistory {
+  /** Bucket start times (epoch ms) with non-zero volume, ascending, keyed by normalized `input`. */
+  arrivalsByKey: Record<string, number[]>;
+  /** Oldest bucket start actually returned (epoch ms), across every Source — i.e. how far back the
+   *  store really goes, which is what bounds whether any given cadence is verifiable. */
+  historyStart: number;
+  /** Bucket width actually used, so a caller knows the resolution of the gaps it's measuring. */
+  bucketMs: number;
+}
+
+/** 15 minutes. Fine enough to resolve any cadence worth calling intermittent — a Source arriving
+ *  more often than every half hour is continuous for this app's purposes — and coarse enough to
+ *  keep one group-wide query to a few hundred rows per Source rather than thousands. */
+const ARRIVAL_BUCKET_SECONDS = 15 * 60;
+
+export async function fetchArrivalHistory(opts: { groupId: string; now?: number }): Promise<ArrivalHistory> {
+  const now = opts.now ?? Date.now();
+  // Ask for far more than the store holds and take whatever comes back, rather than hardcoding the
+  // observed ~1.7 days: retention is a deployment property, and an org that retains longer should
+  // transparently get better detection without a code change.
+  const earliest = now - 7 * 24 * 60 * 60 * 1000;
+  const res = await queryMetrics({
+    where: groupWhere(opts.groupId),
+    earliest,
+    latest: now,
+    aggs: {
+      aggregations: ['sum("total.in_events").as("v")'],
+      splitBys: ['input'],
+      cumulative: false,
+      timeWindowSeconds: ARRIVAL_BUCKET_SECONDS,
+    },
+  });
+
+  const arrivalsByKey: Record<string, number[]> = {};
+  let historyStart = now;
+  for (const row of res.results) {
+    if (typeof row.input !== 'string') continue;
+    const t = bucketTimeMs(row);
+    if (!Number.isFinite(t)) continue;
+    // Track the window from every returned bucket, including empty ones — the store's real depth
+    // doesn't depend on whether one particular Source happened to deliver in the oldest bucket.
+    if (t < historyStart) historyStart = t;
+    if (Number(row.v ?? 0) <= 0) continue;
+    const key = normalizeInputDimension(row.input);
+    (arrivalsByKey[key] ??= []).push(t);
+  }
+  for (const list of Object.values(arrivalsByKey)) list.sort((a, b) => a - b);
+
+  return { arrivalsByKey, historyStart, bucketMs: ARRIVAL_BUCKET_SECONDS * 1000 };
 }
 
 export interface TrendPoint {
@@ -299,7 +419,11 @@ export async function fetchLastIngestTimes(opts: {
     if (Number(row.v ?? 0) <= 0) continue;
     const t = bucketTimeMs(row);
     if (!Number.isFinite(t)) continue;
-    if (!(row.input in latestByInput) || t > latestByInput[row.input]) latestByInput[row.input] = t;
+    // Normalized like every other `splitBy: 'input'` read — and it matters most here: a Collector
+    // whose newest activity was a manual run would otherwise report its last *scheduled* run as
+    // "last ingest," understating how recently it actually collected anything.
+    const key = normalizeInputDimension(row.input);
+    if (!(key in latestByInput) || t > latestByInput[key]) latestByInput[key] = t;
   }
   return latestByInput;
 }

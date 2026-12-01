@@ -1,10 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { fetchTopologyBundle, type RawOutput } from '../api/topology';
 import {
+  fetchArrivalHistory,
   fetchEndpointVolumeTotals,
   fetchPipelineVolumeTotals,
+  fetchRouteSourceAttribution,
   fetchRouteSourceBreakdown,
   fetchRouteVolumeTotals,
+  type ArrivalHistory,
 } from '../api/metrics';
 import { fetchWorkerStatusesForOutputs } from '../api/workers';
 import { isDestinationStuck } from '../lib/blockedOutput';
@@ -77,7 +80,9 @@ async function fetchOneGroupFlowGraph(groupId: string, unit: VolumeUnit, timeRan
     pipelineTotals,
     routeSourceBreakdown,
     routeSourceBreakdownOther,
+    routeSourceAttribution,
     stuckDestinationIds,
+    arrivalHistory,
   ] = await Promise.all([
     fetchEndpointVolumeTotals({ groupId, splitBy: 'input', unit, earliest, latest }),
     fetchEndpointVolumeTotals({ groupId, splitBy: 'output', unit, earliest, latest }),
@@ -88,7 +93,16 @@ async function fetchOneGroupFlowGraph(groupId: string, unit: VolumeUnit, timeRan
     fetchPipelineVolumeTotals({ groupId, earliest, latest }),
     fetchRouteSourceBreakdown({ groupId, unit, earliest, latest }),
     fetchRouteSourceBreakdown({ groupId, unit: otherUnit, earliest, latest }),
+    // Attribution over the widest retained window, independent of `earliest`/`latest` — which
+    // Sources feed which rules, so the graph's shape stops changing with the top bar's time range.
+    // Degrades to the selected-window breakdown rather than failing the graph: worst case is the
+    // behaviour this replaced.
+    fetchRouteSourceAttribution({ groupId }).catch(() => undefined),
     fetchStuckDestinationIds(groupId, bundle.outputs),
+    // Idle/overdue detection. Degrades to `undefined` rather than failing the whole graph — a
+    // Source then falls back to the original no-volume-means-nodata behaviour, which is exactly
+    // what it did before this existed.
+    fetchArrivalHistory({ groupId }).catch(() => undefined as ArrivalHistory | undefined),
   ]);
 
   return buildFlowGraph(
@@ -104,6 +118,8 @@ async function fetchOneGroupFlowGraph(groupId: string, unit: VolumeUnit, timeRan
       pipelineTotals,
       routeSourceBreakdown,
       routeSourceBreakdownOther,
+      routeSourceAttribution: routeSourceAttribution ?? routeSourceBreakdown,
+      arrivalHistory,
     },
     stuckDestinationIds,
   );

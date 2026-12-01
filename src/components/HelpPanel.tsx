@@ -126,9 +126,9 @@ const GENERAL_SECTIONS: HelpSection[] = [
         </Text>
         <Text as="p">
           The <Term>Events / Bytes</Term> toggle changes the unit of measurement for every headline figure and
-          trend on the page. Signal Path has no page-level toggle — it shows Events only on the canvas and in
-          card headlines, with Bytes available as a secondary figure on individual Source/Destination cards and
-          in their own drawers.
+          trend on the page. On Signal Path it applies to the summary figures only, so those can be compared
+          against the other views; the canvas itself is unaffected, because each component already shows both
+          units wherever it has them.
         </Text>
       </>
     ),
@@ -150,7 +150,20 @@ const GENERAL_SECTIONS: HelpSection[] = [
                     Healthy
                   </Pill>
                 </td>
-                <td>The component is receiving and sending data normally.</td>
+                <td>Enabled, connected into a flow, moving data, with no errors reported.</td>
+              </tr>
+              <tr>
+                <td className="help-ref-table-pill-cell">
+                  <Pill appearance="info" FORCE__className="help-status-pill">
+                    Idle
+                  </Pill>
+                </td>
+                <td>
+                  Enabled and connected, but nothing has passed through it in the selected time range
+                  and no errors were reported. Common and usually not a problem: a collector between
+                  scheduled runs, or a source that simply has nothing to send right now. Widen the
+                  time range to see whether it has been busy recently.
+                </td>
               </tr>
               <tr>
                 <td className="help-ref-table-pill-cell">
@@ -159,27 +172,39 @@ const GENERAL_SECTIONS: HelpSection[] = [
                   </Pill>
                 </td>
                 <td>
-                  Some, but not all, of the component's Worker (or Node, for Edge) processes report it as
-                  blocked. Open the detail drawer to view the per-process breakdown.
+                  Errors were reported, but some work still succeeded — a destination blocked on one
+                  worker out of three, or a collector where some runs failed and others completed.
+                  Worth investigating; data is still moving.
                 </td>
               </tr>
               <tr>
                 <td className="help-ref-table-pill-cell">
                   <Pill appearance="danger" FORCE__className="help-status-pill">
-                    Blocked
+                    Failed
                   </Pill>
                 </td>
-                <td>Events are arriving but none are being forwarded. Investigate this component first.</td>
+                <td>
+                  Errors were reported and nothing succeeded. This also covers a component that
+                  received events and forwarded none, whether or not anything reported an error —
+                  events going in with none coming out is a failure however it is described.
+                </td>
               </tr>
               <tr>
                 <td className="help-ref-table-pill-cell">
-                  <Pill FORCE__className="help-status-pill">No data</Pill>
+                  <Pill FORCE__className="help-status-pill">Not in use</Pill>
                 </td>
-                <td>No activity was observed within the selected time range. Widen the time range before concluding that an issue exists.</td>
+                <td>
+                  Cannot process data as configured — either switched off in Cribl, or switched on
+                  but not connected to anything. Nothing is wrong; it simply is not part of a flow.
+                </td>
               </tr>
             </tbody>
           </table>
         </div>
+        <Text as="p" color="subtle">
+          Flow Explorer's Status column states the same condition in a single word: Processing, Idle,
+          Warning, or Error.
+        </Text>
       </>
     ),
   },
@@ -216,8 +241,29 @@ const GENERAL_SECTIONS: HelpSection[] = [
           matches components that are turned on in Cribl's own configuration, independent of whether any traffic
           has actually been observed. <Term>Active</Term> is the default selection on load and hides components
           with no observed data, which is typically preferable in a high-volume environment. The{' '}
-          <Term>Unhealthy</Term> filter matches components in a Blocked or Degraded state, as a partial blockage
+          <Term>Unhealthy</Term> filter matches components in a Failed or Degraded state, as a partial failure
           remains relevant under this filter.
+        </Text>
+        <Text as="p">
+          <Term>Active</Term> includes sources shown as Idle. A source resting between scheduled runs is working
+          correctly, so it remains visible under the default filter rather than being hidden alongside components
+          with genuinely unexplained silence.
+        </Text>
+        <SubHeading>The source type filter</SubHeading>
+        <Text as="p">
+          Alongside the status filter, the source type selector narrows to <Term>Streaming</Term>,{' '}
+          <Term>Scheduled</Term>, or <Term>Internal</Term> sources. <Term>Streaming</Term> covers everything that
+          receives continuously, which includes both push sources such as Syslog and HTTP and streaming pull
+          connectors such as Kafka and Kinesis. <Term>Scheduled</Term> covers Collectors and any other source
+          that runs on a cron schedule, such as Exec or ServiceNow. <Term>Internal</Term> covers Cribl's own
+          telemetry and sample data — CriblLogs, CriblMetrics, and Datagen.
+        </Text>
+        <Text as="p">
+          The two filters narrow on independent axes — what a source is, and how it is currently behaving — so
+          they combine rather than replacing one another. Note that a source is categorised by how it is
+          configured, not by how its data happens to arrive: a monitored directory receiving a nightly file is
+          configured as streaming and is listed under <Term>Streaming</Term>, even though its status may show as
+          Idle between deliveries.
         </Text>
         <Text as="p">
           Overview does not use this shared filter — its Node Inventory panel has its own, more specific search
@@ -377,7 +423,7 @@ const OVERVIEW_SECTIONS: HelpSection[] = [
           compact bars, uptime, the process count, inbound and outbound volume, a blocked-events count, and Cribl's
           own reported process status (for example, <Term>healthy</Term>). CPU, memory, disk, and uptime are read
           directly from that specific node, so they're real for Edge Nodes as well as Stream Workers. This status
-          field is Cribl's own raw signal, not this application's derived Healthy/Degraded/Blocked judgment — the
+          field is Cribl's own raw signal, not this application's derived Healthy/Degraded/Failed judgment — the
           "Workers" card at the top of the page counts against this same signal, so the two always agree. The table
           is sortable and searchable using the box above it; it has no separate status filter of its own. Clicking a
           row opens a detail panel with the node's deployed configuration (including whether it's fallen behind the
@@ -438,6 +484,34 @@ const SIGNAL_PATH_SECTIONS: HelpSection[] = [
           when either endpoint is hovered over or selected, and its entire connected path — every card and line
           sharing that same real, attributed Source — highlights accordingly, not only the segment beneath the
           cursor.
+        </Text>
+      </>
+    ),
+  },
+  {
+    tabId: 'signalPath',
+    id: 'signalpath-layouts',
+    title: 'Compact and Detailed',
+    body: (
+      <>
+        <SubHeading>Compact and Detailed</SubHeading>
+        <Text as="p">
+          The top bar switches between two layouts of the same diagram.
+        </Text>
+        <TermList>
+          <li>
+            <Term>Detailed</Term> — Gives every component its own card, with its own volume and status, and
+            draws each connection.
+          </li>
+          <li>
+            <Term>Compact</Term> — Reduces each component to a labelled chip so a large deployment fits on one
+            screen, and draws a component's path when you point at it rather than drawing every path at once.
+            Each lane keeps its own filter box.
+          </li>
+        </TermList>
+        <Text as="p" color="subtle">
+          Selecting the pin on a component keeps its path drawn after the pointer moves away. Pinned paths
+          accumulate, and <Term>Clear pins</Term> removes them.
         </Text>
       </>
     ),
@@ -530,10 +604,12 @@ const FLOW_EXPLORER_SECTIONS: HelpSection[] = [
             indicated beneath.
           </li>
           <li>
-            <Term>Count</Term> — Indicates how many distinct Route rules contribute to this pair.
+            <Term>Rules</Term> — Indicates how many distinct Route rules contribute to this pair; the rules
+            themselves are named in the cell's tooltip.
           </li>
           <li>
-            <Term>Path</Term> — Displays a compact glyph representing the stage count for this flow.
+            <Term>Path</Term> — Displays a compact glyph representing each stage this flow passes through,
+            colored by that stage's own status.
           </li>
           <li>
             <Term>Trend</Term> — Displays a per-row sparkline for the selected window.
@@ -541,6 +617,13 @@ const FLOW_EXPLORER_SECTIONS: HelpSection[] = [
           <li>
             <Term>In / Out / Reduction</Term> — Displays volume and the resulting reduction; only an increase is
             flagged.
+          </li>
+          <li>
+            <Term>Status</Term> — States what the flow is doing in a single word.
+          </li>
+          <li>
+            <Term>Details</Term> — Reports the underlying fault in Cribl's own wording, and remains empty where
+            nothing is wrong.
           </li>
         </TermList>
         <Text as="p" color="subtle">
@@ -561,8 +644,8 @@ const FLOW_EXPLORER_SECTIONS: HelpSection[] = [
         <Text as="p">
           Each expanded row displays the resolved chain from Source through Destination, with every stage colored
           according to its actual status, accompanied by a plain-language caption describing the current
-          condition. A row supported by more than one Route rule expands into a separate chain for each
-          contributing rule.
+          condition. Where more than one Route rule carries the same pair, the chain divides at the rules that
+          differ and rejoins at the first stage they share again, so each shared component appears once.
         </Text>
       </>
     ),
@@ -612,9 +695,15 @@ const ABOUT_SECTIONS: HelpSection[] = [
           Data Flow Monitor for Cribl is built by Discovered Intelligence.
         </Text>
         <Text as="p">
-          <a href="https://discoveredintelligence.com" target="_blank" rel="noopener noreferrer">
-            discoveredintelligence.com
+          <a href="https://discoveredintelligence.ca" target="_blank" rel="noopener noreferrer">
+            discoveredintelligence.ca
           </a>
+        </Text>
+        <Text as="p">
+          For support, contact{' '}
+          {/* `mailto:` rather than a plain address: the platform opens it in the reader's own mail
+              client, and no new tab is involved, so `target`/`rel` would do nothing here. */}
+          <a href="mailto:support@discoveredintelligence.ca">support@discoveredintelligence.ca</a>.
         </Text>
       </>
     ),

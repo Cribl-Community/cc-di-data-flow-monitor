@@ -1,5 +1,6 @@
 import { api, type ApiListResponse } from './client';
 import { queryMetrics } from './metrics';
+import { listCollectors, normalizeInputDimension } from './collectors';
 import { listWorkerGroups } from './groups';
 import { listInputs } from './topology';
 import { metricsKey } from '../lib/topology';
@@ -138,13 +139,23 @@ export async function fetchSourceLabels(): Promise<Map<string, string>> {
 
   await Promise.all(
     groups.map(async (g) => {
-      let inputs;
-      try {
-        inputs = await listInputs(g.id);
-      } catch {
-        return;
-      }
-      for (const input of inputs) {
+      // Collectors are labelled from their own endpoint alongside push/internal Sources — their
+      // ingest is fully billable (`LICENSE_EXEMPT_SOURCE_TYPES` deliberately doesn't list
+      // `collection`), so without this a real, metered Pull Source would render on the By Source
+      // chart as the raw `collection:<id>` key while every other source showed a real name.
+      // Fetched and failed independently: an org that hasn't granted `/m/:gid/lib/jobs` still gets
+      // labels for everything it *can* list, matching this function's existing per-group
+      // degradation.
+      const [inputs, collectors] = await Promise.all([
+        listInputs(g.id).catch(() => undefined),
+        listCollectors(g.id).catch(() => []),
+      ]);
+      if (inputs === undefined && collectors.length === 0) return;
+      const labelled = [
+        ...(inputs ?? []).map((i) => ({ type: i.type, id: i.id })),
+        ...collectors.map((c) => ({ type: 'collection', id: c.id })),
+      ];
+      for (const input of labelled) {
         entries.push({ key: sourceKey(g.id, metricsKey(input.type, input.id)), groupName: g.name, id: input.id });
         idOccurrences.set(input.id, (idOccurrences.get(input.id) ?? 0) + 1);
       }
@@ -222,12 +233,18 @@ async function fetchSourceBreakdown(opts: { earliest: number; latest: number; ti
 
   const byDate = new Map<number, Map<string, number>>();
   for (const row of res.results) {
-    const input = row.input;
+    const rawInput = row.input;
     const groupId = row.__worker_group;
     const startSeconds = row.starttime;
-    if (typeof input !== 'string' || typeof groupId !== 'string' || typeof startSeconds !== 'number') continue;
-    // `input` is always `${type}:${id}` (confirmed elsewhere in this app — `metricsKey`'s own
-    // format) — the type is everything before the first colon, real ids never contain one.
+    if (typeof rawInput !== 'string' || typeof groupId !== 'string' || typeof startSeconds !== 'number') continue;
+    // Folded onto the stable per-Collector key first, so a Collector's ad-hoc runs bill against
+    // the Collector itself rather than appearing as a separate one-off "source" per run — see
+    // `normalizeInputDimension`. A no-op for every non-Collector row.
+    const input = normalizeInputDimension(rawInput);
+    // `input` is `${type}:${id}` — `metricsKey`'s own format — so the type is everything before
+    // the FIRST colon. (Deliberately not the last: an id can itself contain a colon. Confirmed
+    // live in the test org, which reports both `syslog:in_syslog_tls` and a sub-keyed
+    // `syslog:in_syslog_tls:tcp`; both must read as type `syslog`.)
     const colonIdx = input.indexOf(':');
     const inputType = colonIdx === -1 ? input : input.slice(0, colonIdx);
     if (LICENSE_EXEMPT_SOURCE_TYPES.has(inputType)) continue;

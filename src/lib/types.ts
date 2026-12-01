@@ -41,10 +41,18 @@ export interface WorkerGroupSummary {
 /**
  * green = receiving & sending, grey = no data, red = receiving but not sending (or every real
  * Worker process reports a Destination as blocked). orange ("degraded") is never derived from a
- * drop count or an operational warning (see `deriveHealth`) — the only source of it anywhere in
- * this app is `withWorkerAlert`'s partial (some-but-not-all-workers) per-worker-blocked escalation.
+ * drop count or an operational warning (see `deriveHealth`) — its sources are `withWorkerAlert`'s
+ * partial (some-but-not-all-workers) per-worker-blocked escalation, and a scheduled Source that has
+ * gone overdue against its own cadence (`lib/sourceCadence.ts`).
+ *
+ * blue ("idle") is the one status that is *not* a judgement about data movement: it means a Source
+ * that runs on a rhythm is quiet **because it isn't due yet**, which is its correct, healthy
+ * resting state. It exists because folding that into `nodata` was actively misleading — a
+ * Collector that ran forty minutes ago and one that has been broken for a week both read "No data"
+ * and were both hidden by the default `'active'` filter. Only Sources with a known cadence can
+ * ever be `idle`; everything else with no volume stays `nodata`.
  */
-export type HealthStatus = 'good' | 'degraded' | 'nodata' | 'blocked';
+export type HealthStatus = 'good' | 'degraded' | 'failed' | 'idle' | 'inert';
 
 export type VolumeUnit = 'events' | 'bytes';
 
@@ -112,6 +120,47 @@ interface NodeMetrics {
   };
 }
 
+/**
+ * How much of a component's work failed in the selected window. See `lib/componentStatus.ts` for
+ * how each kind computes it, and CLAUDE.md for the model it feeds.
+ */
+export type FailureTier =
+  /** Nothing failed. */
+  | 'none'
+  /** Some units failed, others didn't. */
+  | 'partial'
+  /** Everything failed. */
+  | 'total'
+  /** No attempts, or this kind has no failure signal at all. Distinct from `'none'`: that asserts
+   *  success, this asserts nothing, and the model never infers a fault from absence. */
+  | 'unknown';
+
+/**
+ * What `lib/sourceCadence.ts` concluded about a Source's rhythm. Lives here, in the app's
+ * dependency-leaf module, so `GraphNode` can carry it without `types.ts` reaching back into the
+ * api layer that `sourceCadence.ts` itself depends on.
+ */
+export interface CadenceVerdict {
+  /**
+   * `continuous` — flowing steadily; ordinary rules apply, nothing here changes its health.
+   * `declared`   — cadence from the Source's own cron schedule.
+   * `learned`    — cadence measured from its own observed arrival pattern.
+   * `none`       — no cadence known; ordinary rules apply.
+   */
+  kind: 'continuous' | 'declared' | 'learned' | 'none';
+  /** Expected gap between arrivals, when known. */
+  intervalMs?: number;
+  /** Newest observed arrival (epoch ms), or `undefined` if none in retained history. */
+  lastArrivalAt?: number;
+  /** False when the overdue threshold exceeds retained metrics history, so no judgement is
+   *  possible either way — reported honestly rather than guessed at. */
+  verifiable: boolean;
+  /** Quiet for longer than its own cadence allows. Only ever true when `verifiable`. */
+  overdue: boolean;
+  /** Quiet, but within its expected rhythm — the state that reads as `idle`, not "no data". */
+  idle: boolean;
+}
+
 export interface GraphNode {
   id: string;
   kind: NodeKind;
@@ -152,6 +201,31 @@ export interface GraphNode {
   functionCount?: number;
   /** Cribl connector type (e.g. `splunk`, `datagen`) — needed to build the config deep link for sources/destinations. */
   refType?: string;
+  /**
+   * Whether this component is connected to anything in the built graph — it has at least one edge.
+   * A Source that sends nowhere, or a Destination nothing dispatches to, can never move data, which
+   * makes it `inert` in exactly the way a disabled one is (see CLAUDE.md's component status model).
+   * Set by a shared post-pass in both graph builders from the edges they actually produced, rather
+   * than re-derived per kind from config — the edges *are* the wiring, so reading them cannot
+   * disagree with what the canvas draws.
+   */
+  wired?: boolean;
+  /**
+   * Failure evidence for this component, computed by the graph builder from whatever signal its
+   * kind actually has — a Collector's run records, a Destination's per-Worker flags. Left unset
+   * where the kind has no failure signal at all, which the model reads as "nothing known" rather
+   * than "nothing wrong". Carried on the node so the canvas and the table can't derive it
+   * differently from each other.
+   */
+  failureTier?: FailureTier;
+  /** Short description of this component's most recent failure, shown regardless of the selected
+   *  time range. Currently set for Collectors only — see `CollectorRunHealth.lastFailureSummary`
+   *  for why it must not be window-scoped. */
+  failureSummary?: string;
+  /** Source nodes only: what was concluded about this Source's rhythm. Drives the `idle` health
+   *  status and the drawer's explanation of it; `undefined` for every other node kind, and for a
+   *  Source when arrival history wasn't available. */
+  cadence?: CadenceVerdict;
   /**
    * Set on a `routes` node: each rule's own health, keyed by rule id. A route table's rules are
    * independent — one rule being degraded doesn't mean they all are — so this drives per-row
@@ -237,6 +311,16 @@ export interface GraphEdge {
    * which ones, so the Signal Path draws the real fan-in rather than guessing 1:1.
    */
   observedSourceIds?: string[];
+  /**
+   * QuickConnect legs only, and read from config rather than traffic: the Source whose own
+   * `connections` entry this edge belongs to.
+   *
+   * A Pipeline can be shared by several legs, and by Route rules as well — `passthru` in the test
+   * org is fed by two QuickConnect legs *and* by a rule's chaining Pipeline. A leg is the unit that
+   * owns its edges, and without an owner a trace walking through such a Pipeline cannot tell which
+   * of the flows meeting there it arrived on. See `configTrace.ts`.
+   */
+  quickConnectSourceIds?: string[];
   disabled?: boolean;
 }
 
@@ -304,6 +388,35 @@ export const TIME_RANGE_OPTIONS: TimeRangeOption[] = [
  * aggregates them into one row for Flow Matrix's cell math, but Flow Explorer wants to show each
  * contributing flow individually under that same aggregate, which is what this is for.
  */
+/**
+ * How a Source -> Destination relationship is known — the app's confidence in the *wiring*, kept
+ * separate from its confidence in the numbers.
+ *
+ * Until Phase 1 there were really only two of these and neither was written down: a pair either had
+ * volume in the selected window or it was reconstructed from config. Separating attribution from
+ * volume created a real third case — a pair Cribl genuinely observed, just not in the window on
+ * screen — so a zero-volume row now has two very different meanings that looked identical.
+ *
+ * A row fed by several rules takes the strongest of them: if any contributing rule carried traffic,
+ * the pair carried traffic.
+ */
+export type EvidenceTier =
+  /** No metrics evidence at either horizon. The path is read from configuration — route filters
+   *  parsed against the Source's key, or explicit QuickConnect wiring. An inference, not a sighting. */
+  | 'configured'
+  /** Cribl reported this Source feeding this rule within the retained attribution window, but not
+   *  in the selected one. The relationship is observed fact; the window is simply quiet. */
+  | 'attributed'
+  /** Cribl reported traffic for this exact pair in the selected window. */
+  | 'measured';
+
+export const EVIDENCE_RANK: Record<EvidenceTier, number> = { configured: 0, attributed: 1, measured: 2 };
+
+/** The stronger of two tiers — what a pair fed by several rules ends up with. */
+export function strongestEvidence(a: EvidenceTier, b: EvidenceTier): EvidenceTier {
+  return EVIDENCE_RANK[b] > EVIDENCE_RANK[a] ? b : a;
+}
+
 export interface IndividualFlow {
   id: string;
   /** The Route rule's own configured name, or "QuickConnect" — never a bare rule id, which isn't
@@ -320,6 +433,8 @@ export interface IndividualFlow {
    *  `pipelineId` itself — empty/absent when there's no chain. Lets a chained flow's own expanded
    *  diagram (`resolveIndividualFlowSteps`) show every real hop, not just the first. */
   chainPipelineIds?: string[];
+  /** How this one contributing rule's path is known. See `EvidenceTier`. */
+  evidence: EvidenceTier;
 }
 
 /**
@@ -366,6 +481,10 @@ export interface FlowSummary {
     inEvents?: number;
     outEvents?: number;
   };
+  /** How this pair's wiring is known — the strongest tier among `flows`. See `EvidenceTier`.
+   *  Deliberately independent of `health`: a `configured` row can be perfectly good config we have
+   *  simply never seen carry anything, and a `measured` row can be failing. */
+  evidence: EvidenceTier;
 }
 
 /**
@@ -430,6 +549,21 @@ export type SidebarMode = 'collapsed' | 'expanded' | 'hover';
  *  happens to be — see `components/FlowCanvas/FlowCanvas.tsx`'s `FlowAnimationOverlay` for the
  *  actual rendering. A real, persisted Settings preference (not page-local state) now that Signal
  *  Path is a real, permanent view rather than a standalone validation page. */
+/**
+ * Which Signal Path canvas to draw.
+ *
+ * `detailed` is the original: one card per component, every edge drawn at all times. `compact`
+ * shrinks each card to a 22px chip and wraps the lane, roughly quadrupling how much of a
+ * deployment fits on screen, then draws the edges for one component only, on hover. The two read
+ * the same graph and honour the same filters — this picks a renderer, not a data model.
+ */
+export type CanvasStyle = 'detailed' | 'compact';
+
+export const CANVAS_STYLE_OPTIONS: { id: CanvasStyle; label: string }[] = [
+  { id: 'detailed', label: 'Detailed' },
+  { id: 'compact', label: 'Compact' },
+];
+
 export type FlowAnimationStyle = 'none' | 'dots' | 'ants' | 'sweep' | 'comet' | 'ribbon' | 'density';
 
 /** The fixed set of choices for "how many of the top Sources by volume to show" — the Top Sources
@@ -458,6 +592,7 @@ export interface UserPreferences {
   autoRefreshId: AutoRefreshOption['id'];
   sidebarMode: SidebarMode;
   flowAnimationStyle: FlowAnimationStyle;
+  canvasStyle: CanvasStyle;
   /** Worker Inventory's own mini-bar "warn" (amber) cutoffs, as a percent — the "danger" (red)
    *  cutoff stays a fixed 85 regardless (see `FleetRoster.tsx`'s own `UtilCell`), so these only
    *  ever tune how eager the amber band is, never what counts as red. Deliberately *not* wired
@@ -477,6 +612,16 @@ export interface UserPreferences {
   memPressureWarnPctEdge?: number;
   diskPressureWarnPctStream?: number;
   diskPressureWarnPctEdge?: number;
+  /**
+   * Whether a node detail drawer collapses its own empty sections on open — a section with nothing
+   * in it (no trend points, no volume figures, no rows) takes just as much vertical space as a full
+   * one, pushing whatever the reader actually came for below the fold.
+   *
+   * `true` by default. Turning it off makes every section open on open, but never removes the
+   * ability to collapse one by hand, nor the drawer's own "Collapse empty" control — the setting
+   * governs what happens *automatically*, not what the reader is allowed to do.
+   */
+  autoCollapseEmptyDrawerSections?: boolean;
   /** How many Sources the Top Sources filter (Signal Path/Flow Explorer top bars) narrows down to
    *  when switched on — one of `TOP_SOURCES_COUNT_OPTIONS`. The filter's own on/off state is a
    *  session-only `AppState` field (`topSourcesEnabled`), matching `statusFilter`'s own "shared,
@@ -486,11 +631,15 @@ export interface UserPreferences {
 
 export const DEFAULT_PREFERENCES: UserPreferences = {
   defaultView: DEFAULT_VIEW,
-  // System, not a hardcoded 'dark' — per explicit direction for the fresh-start per-user defaults
-  // (see AppState.tsx's own `userScopedKey` doc comment for the rest of that cutover). `lib/theme.
-  // ts`'s `useApplyTheme` already handles 'system' by tracking the OS preference live, no separate
-  // wiring needed here.
-  theme: 'system',
+  // Dark, per explicit direction, and what the Settings panel has always told people this default
+  // is. It was 'system', which meant a reader on a light desktop met a light app inside a Cribl
+  // session that is itself dark by default — the app looked like it belonged to something else.
+  // 'system' is still there to choose, and `lib/theme.ts`'s `useApplyTheme` still tracks the OS
+  // preference live for anyone who picks it.
+  //
+  // This is the default for a reader with no stored preference. Anyone who already has one keeps
+  // it, including an explicit 'system'.
+  theme: 'dark',
   // Bytes, not Events — per explicit direction that every page's default metric should match
   // (`lastTimeRangeId` below was already '1h' everywhere; this was the one default that wasn't
   // actually consistent, since it silently meant "whichever unit was last used" would drift back
@@ -505,6 +654,13 @@ export const DEFAULT_PREFERENCES: UserPreferences = {
   // No animation by default — matches Signal Path's own established default from its validation-
   // page days.
   flowAnimationStyle: 'none',
+  // Detailed by default. Compact is strictly better on a large deployment, but it is also a
+  // different reading experience, and a first-time user should meet the canvas this app has
+  // always had rather than be opted into the denser one without asking.
+  canvasStyle: 'detailed',
+  // On by default, per explicit direction — an empty section is noise, and the drawer is the one
+  // place in this app where vertical space is genuinely scarce.
+  autoCollapseEmptyDrawerSections: true,
   // Matches `UtilCell`'s own previous hardcoded values exactly — a user who never touches this
   // setting sees byte-for-byte the same mini-bar coloring as before this preference existed, for
   // both products (Stream and Edge started out sharing one implicit 70 cutoff too).

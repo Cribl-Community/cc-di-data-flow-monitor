@@ -1,7 +1,18 @@
 import { Text } from '@capra/core';
 import { useAppState } from '../state/AppState';
-import { ALL_GROUPS_ID, TIME_RANGE_OPTIONS, type GroupProductFilter, type StatusFilter } from '../lib/types';
+import {
+  ALL_GROUPS_ID,
+  CANVAS_STYLE_OPTIONS,
+  TIME_RANGE_OPTIONS,
+  type GroupProductFilter,
+  type StatusFilter,
+} from '../lib/types';
 import { isGroupOfProduct, isSupportedGroup } from '../api/groups';
+import {
+  SOURCE_CATEGORY_FILTER_LABEL,
+  SOURCE_CATEGORY_FILTER_ORDER,
+  type SourceCategoryFilter,
+} from '../lib/sourceCategory';
 import type { CriblUser } from '../lib/cribl-globals';
 import { CommitDeployStatus } from './CommitDeployStatus';
 import './PageHeader.css';
@@ -43,13 +54,24 @@ const ALL_GROUPS_LABEL: Record<GroupProductFilter, string> = {
 // `AppState.tsx`'s own `topSourcesEnabled` field for why it's mutually exclusive with these five
 // rather than a plain 6th `StatusFilter` value (it needs to *rank* nodes, not just test one at a
 // time, which every real `StatusFilter` value's own predicate does).
-const STATUS_FILTER_ORDER: StatusFilter[] = ['all', 'enabled', 'active', 'unhealthy', 'nodata'];
+// Two ids are deliberately absent from the bar while staying fully supported everywhere else —
+// both keep their `StatusFilter` value and their `matchesStatusFilter` case, so a saved view or a
+// shared URL naming either still resolves:
+//   `nodata` ("Not in use") — every other option answers "show me a thing to look at"; this one
+//     answered "show me the things there is nothing to say about".
+//   `enabled` — nearly everything enabled is also active, so it sat next to "Active" selecting
+//     almost the same set, for a button's worth of a row that runs out of width first on a small
+//     screen.
+const STATUS_FILTER_ORDER: StatusFilter[] = ['all', 'active', 'unhealthy'];
+// The `nodata` *id* is kept so existing Saved Views and shared URLs keep resolving; what it matches
+// is now `inert` (see `matchesStatusFilter`), so the label says that rather than "No data", which
+// described a symptom the model no longer has a state for.
 const STATUS_FILTER_LABEL: Record<StatusFilter, string> = {
   all: 'All',
   enabled: 'Enabled',
   active: 'Active',
   unhealthy: 'Unhealthy',
-  nodata: 'No data',
+  nodata: 'Not in use',
 };
 
 interface PageHeaderProps {
@@ -66,16 +88,32 @@ interface PageHeaderProps {
    *  individual cards, never as a page-level unit toggle). Every other page still gets it. */
   showMetricToggle?: boolean;
   /** Adds a "Top N Active" button to the shared status-filter row — a real 6th, mutually-exclusive
-   *  option alongside All/Enabled/Active/Unhealthy/No data (see `AppState.tsx`'s own `statusFilter/
+   *  option alongside All/Enabled/Active/Unhealthy/Not in use (see `AppState.tsx`'s own `statusFilter/
    *  set`/`topSources/setEnabled` reducer cases), narrowing the page's own view down to just the top
    *  `state.topSourcesCount` *active* (real, non-zero-volume) Sources by volume in the selected time
    *  range — and, on Signal Path, everything those Sources actually reach. Off by default; only
    *  Signal Path and Flow Explorer opt in, since Overview has no equivalent per-Source canvas/table
    *  to narrow. Requires `showStatusFilter` — there's no separate row to add it to otherwise. */
   showTopSourcesToggle?: boolean;
+  /** Shows the Detailed/Compact canvas switcher — Signal Path only, since it is the one page with
+   *  two renderers for the same graph. See `CanvasStyle`. */
+  showCanvasStyle?: boolean;
+  /** The page's own summary figures, pinned to the right end of the control row beside the pending
+   *  Commit & Deploy warning. Here rather than in a row of their own: a strip holding four numbers
+   *  cost a whole band of vertical space above the content it described, and the control row had
+   *  room going spare at its right end. */
+  summary?: React.ReactNode;
 }
 
-export function PageHeader({ title, children, showStatusFilter = true, showMetricToggle = true, showTopSourcesToggle = false }: PageHeaderProps) {
+export function PageHeader({
+  title,
+  children,
+  showStatusFilter = true,
+  showMetricToggle = true,
+  showTopSourcesToggle = false,
+  showCanvasStyle = false,
+  summary,
+}: PageHeaderProps) {
   const { state, dispatch } = useAppState();
   const welcomeName = displayNameFor(state.criblUser);
   // Scoped to just the top-left Stream/Edge toggle's own current product — "All Worker Groups"
@@ -160,6 +198,24 @@ export function PageHeader({ title, children, showStatusFilter = true, showMetri
           ))}
         </select>
 
+        {/* Which canvas draws the same graph. Placed with the other view-shaping controls rather
+            than beside the filters, because it changes how the page is drawn, not what is on it. */}
+        {showCanvasStyle && (
+          <div className="segmented" role="group" aria-label="Canvas style">
+            {CANVAS_STYLE_OPTIONS.map((o) => (
+              <button
+                key={o.id}
+                type="button"
+                className={state.canvasStyle === o.id ? 'active' : ''}
+                aria-pressed={state.canvasStyle === o.id}
+                onClick={() => dispatch({ type: 'canvasStyle/set', canvasStyle: o.id })}
+              >
+                {o.label}
+              </button>
+            ))}
+          </div>
+        )}
+
         {showMetricToggle && (
           <div className="segmented" role="group" aria-label="Metric">
             <button
@@ -179,6 +235,29 @@ export function PageHeader({ title, children, showStatusFilter = true, showMetri
               Bytes
             </button>
           </div>
+        )}
+
+        {showStatusFilter && (
+          // Source *type*, deliberately a separate control from the status filter below and from
+          // the time range beside it. It narrows on what a Source is (how it's configured), while
+          // the status filter narrows on how it's currently behaving — two independent axes that
+          // combine. Notably the time range is NOT coupled to this: health is derived from volume
+          // in the selected window, so widening that window for one Source type would quietly make
+          // continuously-receiving Sources read healthy long after they'd died. Cadence-based
+          // idle/overdue detection uses its own separate history window instead — see
+          // `api/metrics.ts`'s `fetchArrivalHistory`.
+          <select
+            className="pill-select"
+            aria-label="Source type"
+            value={state.sourceCategory}
+            onChange={(e) => dispatch({ type: 'sourceCategory/set', sourceCategory: e.target.value as SourceCategoryFilter })}
+          >
+            {SOURCE_CATEGORY_FILTER_ORDER.map((c) => (
+              <option key={c} value={c}>
+                {SOURCE_CATEGORY_FILTER_LABEL[c]}
+              </option>
+            ))}
+          </select>
         )}
 
         {showStatusFilter && (
@@ -210,12 +289,18 @@ export function PageHeader({ title, children, showStatusFilter = true, showMetri
 
         {children}
 
-        <CommitDeployStatus
-          pendingCommits={pendingCommits}
-          pendingDeployGroups={pendingDeployGroups}
-          redirectGroupId={commitDeployRedirectGroupId}
-          redirectProduct={state.groupProductFilter}
-        />
+        {/* Pinned to the right end as one unit, warning first: the warning is an exception that
+            appears and disappears, so anchoring the figures to the edge instead keeps them from
+            shifting sideways every time a commit lands. */}
+        <div className="control-bar-trailing">
+          <CommitDeployStatus
+            pendingCommits={pendingCommits}
+            pendingDeployGroups={pendingDeployGroups}
+            redirectGroupId={commitDeployRedirectGroupId}
+            redirectProduct={state.groupProductFilter}
+          />
+          {summary}
+        </div>
       </div>
     </header>
   );

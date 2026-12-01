@@ -2,6 +2,31 @@
   flex: 1;
   display: flex;
   min-height: 0;
+  /* Positioning context for the pin-clearing control, which floats over the canvas rather than
+     scrolling inside it. */
+  position: relative;
+}
+
+/* Only rendered while pins exist (see `SignalPathPage.tsx`), in the canvas's bottom-right corner. */
+.canvas-pins-clear {
+  position: absolute;
+  right: token('spacing.2xl');
+  bottom: token('spacing.xl');
+  z-index: 2;
+  height: token('dimension.component.sm');
+  padding: 0 token('spacing.md');
+  border: token('border.default');
+  border-radius: token('radius.md');
+  background: token('color.background.panel.solid');
+  box-shadow: token('shadow.low.down');
+  font: token('typography.body.sm.semibold');
+  color: token('color.foreground.default');
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.canvas-pins-clear:hover {
+  border-color: token('color.border.accent.strong');
 }
 
 .signal-path-status {
@@ -33,6 +58,7 @@
   text-transform: uppercase;
   letter-spacing: 0.04em;
 }
+
 
 .signal-path-drawer-header-actions {
   display: flex;

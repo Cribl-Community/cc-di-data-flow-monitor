@@ -1,4 +1,12 @@
 import { api, groupScoped, type ApiListResponse } from './client';
+import {
+  collectorAsInput,
+  listCollectorRuns,
+  listCollectors,
+  summarizeCollectorRuns,
+  type CollectorRunHealth,
+  type RawCollectorJob,
+} from './collectors';
 
 // Raw shapes, trimmed to the fields this app actually reads — confirmed against this project's
 // own openapi.json (RouteConf, Pipeline, InputResponse/OutputResponse, OutputRouter,
@@ -51,6 +59,30 @@ interface RawQuickConnect {
 export interface RawInput {
   id: string;
   type: string;
+  /**
+   * Collectors only (`type === 'collection'`) — the real connector type behind the Collector
+   * (`rest`, `s3`, `filesystem`, …), from `collector.type`. Deliberately a *separate* field rather
+   * than folded into `type`: `type` has to stay the literal `'collection'` because that's the
+   * segment Cribl's own metrics carry (`input` splits as `collection:<id>`), while the config deep
+   * link needs the connector type instead — the two genuinely differ for this one Source kind.
+   * See `collectorAsInput` and `criblConfigPath`.
+   */
+  collectorType?: string;
+  /**
+   * The Source's own declared schedule, when it has one. Two very different Source kinds populate
+   * this and they're deliberately treated identically downstream:
+   *   - **Collectors**, from the job's `schedule.cronSchedule` (set by `collectorAsInput`, and only
+   *     when the schedule is actually enabled — a Collector that only ever runs ad-hoc has no
+   *     cadence to be measured against).
+   *   - **Cron-scheduled system inputs**, which carry `cronSchedule` natively in their own config.
+   *     Confirmed present on `exec`, `okta`, `servicenow_table`, `splunk_search` and
+   *     `openai_compliance_logs` by scanning every `Input*` schema in this project's own
+   *     `openapi.json`. These arrive already populated on the `/system/inputs` response, so no
+   *     mapping is needed for them.
+   * Drives both the `'scheduled'` source category and declared-cadence idle/overdue detection —
+   * see `lib/sourceCategory.ts` and `lib/sourceCadence.ts`.
+   */
+  cronSchedule?: string;
   disabled?: boolean;
   /** Pre-processing pipeline id, if configured. */
   pipeline?: string;
@@ -153,21 +185,53 @@ export interface RawTopologyBundle {
   groupId: string;
   routeTables: RawRouteTable[];
   pipelines: RawPipeline[];
+  /** Every Source in the group — push/internal Sources from `/system/inputs` *plus* Collectors
+   *  (Pull) projected onto the same shape from `/lib/jobs`, see `collectors.ts`. Deliberately one
+   *  merged list rather than two: a Collector is a Source in every way that matters to the graph,
+   *  and splitting them would mean a second copy of every wiring rule in `buildFlowGraph`. */
   inputs: RawInput[];
   outputs: RawOutput[];
   inputStatus: RawStatusEntry[];
   outputStatus: RawStatusEntry[];
+  /** The raw Collector configs behind the `type: 'collection'` entries in `inputs` — kept for the
+   *  detail drawer, which shows a Collector's real connector type and schedule. */
+  collectors: RawCollectorJob[];
+  /** Per-Collector operational health derived from run history, keyed by Collector id. Stands in
+   *  for the `/system/status/inputs` entry Collectors never get. Empty when the run-history
+   *  endpoint isn't reachable. */
+  collectorHealth: Map<string, CollectorRunHealth>;
 }
 
-/** Fetches everything needed to build one Worker Group's flow graph, in parallel. */
+/**
+ * Fetches everything needed to build one Worker Group's flow graph, in parallel.
+ *
+ * The two Collector calls degrade to empty rather than failing the whole bundle: an org that
+ * hasn't yet approved this app's newly-declared `/m/:gid/lib/jobs` and `/m/:gid/jobs` policies
+ * (see `config/policies.yml`) should still get the full push/internal graph it got before Pull
+ * support existed, just without Collectors — the same best-effort convention every other
+ * optional, policy-gated call in this app already follows (`fetchStuckDestinationIds`,
+ * `fetchWorkerStatusesForOutputs`).
+ */
 export async function fetchTopologyBundle(groupId: string): Promise<RawTopologyBundle> {
-  const [routeTables, pipelines, inputs, outputs, inputStatus, outputStatus] = await Promise.all([
+  const [routeTables, pipelines, inputs, outputs, inputStatus, outputStatus, collectors, collectorRuns] = await Promise.all([
     getRouteTables(groupId),
     getPipelines(groupId),
     getInputs(groupId),
     getOutputs(groupId),
     getInputStatus(groupId),
     getOutputStatus(groupId),
+    listCollectors(groupId).catch(() => [] as RawCollectorJob[]),
+    listCollectorRuns(groupId).catch(() => []),
   ]);
-  return { groupId, routeTables, pipelines, inputs, outputs, inputStatus, outputStatus };
+  return {
+    groupId,
+    routeTables,
+    pipelines,
+    inputs: [...inputs, ...collectors.map(collectorAsInput)],
+    outputs,
+    inputStatus,
+    outputStatus,
+    collectors,
+    collectorHealth: summarizeCollectorRuns(collectorRuns),
+  };
 }

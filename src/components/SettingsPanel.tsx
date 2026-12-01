@@ -320,6 +320,29 @@ export function SettingsPanel() {
         <div className="settings-page-row">
           <div className="settings-page-label">
             <Text as="p" variant="body-sm-semibold">
+              Collapse empty sections in detail panels
+            </Text>
+            <Text as="p" variant="body-sm-normal" color="subtle">
+              A detail panel section with nothing in it — no trend data, no volume figures, no rows —
+              opens collapsed, so the sections that do have something appear higher up. Turning this
+              off opens every section expanded; sections can still be collapsed individually, and the
+              panel keeps its own Collapse empty control either way.
+            </Text>
+          </div>
+          <select
+            className="settings-page-select"
+            aria-label="Collapse empty sections in detail panels"
+            value={state.autoCollapseEmptyDrawerSections ? 'on' : 'off'}
+            onChange={(e) => dispatch({ type: 'drawerAutoCollapse/set', enabled: e.target.value === 'on' })}
+          >
+            <option value="on">Collapse automatically</option>
+            <option value="off">Always expanded</option>
+          </select>
+        </div>
+
+        <div className="settings-page-row">
+          <div className="settings-page-label">
+            <Text as="p" variant="body-sm-semibold">
               Flow animation style
             </Text>
             <Text as="p" variant="body-sm-normal" color="subtle">

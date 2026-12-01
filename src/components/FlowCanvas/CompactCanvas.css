@@ -1,0 +1,548 @@
+/* Signal Path's compact canvas. See `CompactCanvas.tsx` for why the edges are drawn on demand
+   rather than always — in short, a wrapped lane has no single row per component for an edge to
+   arrive at, so drawing them all is not separable at this density. */
+
+.compact-canvas {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: token('spacing.sm');
+  /* No top padding: it lives on `.compact-lane-sticky` instead, so the sticky filter strip starts
+     at the very top of the scroll content. Left where it was, chips scrolled up into the padding
+     band and were visible *above* the filter boxes, which no amount of background on the header
+     itself can cover. */
+  padding: 0 token('spacing.xl') token('spacing.xl');
+  overflow: auto;
+  min-height: 0;
+}
+
+/* The positioning context every wire is measured against. */
+.compact-frame {
+  position: relative;
+  flex: 0 0 auto;
+}
+
+/* Wires sit under the chips so a chip's own border is never cut by a line passing behind it.
+   `overflow: visible` because a curve's control points can bow slightly outside the frame's own
+   box on a tall lane. */
+.compact-wires {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+  pointer-events: none;
+  z-index: 0;
+}
+
+.compact-wire {
+  stroke-width: 2;
+  stroke-linecap: round;
+  opacity: 0.9;
+}
+
+.compact-wire--success { stroke: token('color.foreground.success.default'); }
+.compact-wire--warning { stroke: token('color.foreground.warning.default'); }
+.compact-wire--danger { stroke: token('color.foreground.danger.default'); }
+.compact-wire--info { stroke: token('color.foreground.info.default'); }
+.compact-wire--default { stroke: token('color.foreground.neutral.default'); }
+
+/* Lanes sit on a grid of equal unit columns, and each lane spans however many units it needs.
+   That is what keeps every chip the same width across every lane: a one-unit lane holds one chip
+   per row and a three-unit lane holds three of the same width, rather than each lane sizing its
+   chips to whatever share of the page it happened to get. The ladder of media queries below trades
+   units for width as the window narrows, so chips stay readable instead of shrinking to nothing. */
+/* Six lane columns weighted by how many chips wide each one is, separated by a real gap.
+ *
+ * The gap is the point. Every wire has to cross from one lane's right edge to the next lane's left
+ * edge, so the inter-lane gap *is* the length of every visible segment — at 8px the lines were
+ * effectively invisible stubs. The detailed canvas gives its edges 72px for the same reason.
+ *
+ * An earlier version put all six lanes on one grid of equal unit columns, which made the gap apply
+ * between every unit rather than only between lanes: widening it to something visible would have
+ * spent most of the row on gutters inside the Sources lane. Weighting the six lanes directly and
+ * fixing each lane's chip-column count (`--compact-cols`) keeps chips uniform — a 3fr lane holding
+ * 3 columns and a 1fr lane holding 1 both land on the same chip width — while the gap applies only
+ * where it is wanted. Routes is an ordinary 1fr lane like the Pipeline ones: a rule is a component
+ * box like any other, and keeping it to a single column means an incoming wire never has to cross
+ * the lane's own chips to reach the rule it belongs to. */
+.compact-lanes {
+  position: relative;
+  z-index: 1;
+  display: grid;
+  grid-template-columns: 3fr 1fr 1fr 1fr 1fr 2fr;
+  column-gap: 56px;
+  /* `stretch`, not `start`: a sticky header can only stay pinned while its own container is still
+     on screen, so under `start` the short lanes' filter boxes scrolled away with their column
+     while the long lanes kept theirs. Stretching every column to the tallest one keeps all six
+     filters reachable at any scroll depth. Chips still sit at the top of each column — nothing
+     centres or spreads them — so this changes the box, not the layout. */
+  align-items: stretch;
+}
+
+.compact-lane--source { --compact-cols: 3; }
+.compact-lane--routes { --compact-cols: 1; }
+.compact-lane--destination,
+.compact-lane--outputRouter { --compact-cols: 2; }
+.compact-lane--prePipeline,
+.compact-lane--pipeline,
+.compact-lane--postPipeline { --compact-cols: 1; }
+
+/* Wide: spend the extra room on a fourth Sources column and a longer run for the wires. */
+@media (min-width: 1750px) {
+  .compact-lanes {
+    grid-template-columns: 4fr 1fr 1fr 1fr 1fr 2fr;
+    column-gap: 68px;
+  }
+  .compact-lane--source { --compact-cols: 4; }
+}
+
+/* Narrower: drop a Sources column and tighten the gap, so chips keep their width rather than
+   shrinking. The gap gives up ground before the chips do, but never all of it. */
+@media (max-width: 1400px) {
+  .compact-lanes {
+    grid-template-columns: 2fr 1fr 1fr 1fr 1fr 2fr;
+    column-gap: 44px;
+  }
+  .compact-lane--source { --compact-cols: 2; }
+}
+
+@media (max-width: 1100px) {
+  .compact-lanes {
+    grid-template-columns: 2fr 1fr 1fr 1fr 1fr 1fr;
+    column-gap: 30px;
+  }
+  .compact-lane--source { --compact-cols: 2; }
+  .compact-lane--destination,
+  .compact-lane--outputRouter { --compact-cols: 1; }
+}
+
+/* Below this the six lanes genuinely cannot stay legible side by side, so the canvas scrolls
+   horizontally rather than crushing them. Left-to-right is the diagram's whole grammar; wrapping
+   the lanes would break the direction of flow, which is worse than a scrollbar. */
+@media (max-width: 760px) {
+  .compact-lanes { min-width: 720px; }
+}
+
+.compact-lane {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: token('spacing.xs');
+}
+
+.compact-lane-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: token('spacing.xs');
+}
+
+.compact-lane-title {
+  font-family: token('core.fontFamily.mono');
+  font-size: 9.5px;
+  font-weight: 600;
+  letter-spacing: 0.13em;
+  color: token('color.foreground.placeholder');
+}
+
+.compact-lane-count {
+  font-family: token('core.fontFamily.mono');
+  font-size: 9.5px;
+  font-variant-numeric: tabular-nums;
+  color: token('color.foreground.placeholder');
+}
+
+/* Title and search box, pinned to the top of the scrollport so a lane's own filter stays reachable
+   after scrolling into a long lane — the behaviour the detailed canvas's `.flow-lane-header`
+   already had, and the reason these two are wrapped together in one element rather than left as
+   siblings: the lane's own `gap` between them was a transparent stripe with chips visibly running
+   through it. The background has to be opaque for the same reason, and is the canvas's own
+   `color.background.application` rather than the lighter panel colour, so the strip reads as the
+   page showing through rather than as a grey band sitting on it. */
+.compact-lane-sticky {
+  position: sticky;
+  top: 0;
+  z-index: 3;
+  display: flex;
+  flex-direction: column;
+  gap: token('spacing.xs');
+  background: token('color.background.application');
+  /* Fills the inter-lane gaps so the pinned strip is one unbroken band — see the same treatment on
+     `.flow-lane-header` (FlowCanvas.css) for why. Wires here are only drawn on hover, but a hover
+     while scrolled would otherwise run a line through the gap between two filter boxes. */
+  box-shadow:
+    48px 0 0 token('color.background.application'),
+    -48px 0 0 token('color.background.application');
+  padding-top: token('spacing.xl');
+  padding-bottom: token('spacing.xs');
+}
+
+/* Search box — the same affordance the detailed canvas's own lane search has, at chip scale.
+   Transparent rather than panel-coloured: its border already separates it from the canvas, and a
+   filled box read as a grey slab against a page that is not grey. */
+.compact-search {
+  display: flex;
+  align-items: center;
+  gap: token('spacing.xs');
+  height: token('dimension.component.sm');
+  padding: 0 token('spacing.xs');
+  background: transparent;
+  border: 1px solid token('color.border.neutral.subtle');
+  border-radius: token('radius.md');
+}
+
+.compact-search svg {
+  width: 12px;
+  height: 12px;
+  flex: none;
+  color: token('color.foreground.placeholder');
+}
+
+.compact-search input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  background: transparent;
+  color: token('color.foreground.default');
+  font: inherit;
+  font-size: 11px;
+  outline: none;
+}
+
+.compact-search-clear {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  padding: 0;
+  width: 14px;
+  height: 14px;
+  display: grid;
+  place-items: center;
+  border-radius: token('radius.full');
+  color: token('color.foreground.placeholder');
+  cursor: pointer;
+  flex: none;
+}
+
+.compact-search-clear:hover { color: token('color.foreground.default'); }
+.compact-search-clear svg { width: 10px; height: 10px; }
+
+/* The density itself: chips wrap into as many columns as the lane's width allows. */
+.compact-chips {
+  display: grid;
+  /* Exactly as many chip columns as the lane has unit columns — `auto-fill` would pack a wide
+     lane with many narrow chips instead, which is what made chip widths differ between lanes. */
+  grid-template-columns: repeat(var(--compact-cols, 1), minmax(0, 1fr));
+  gap: 4px;
+  align-content: start;
+}
+
+.compact-chip {
+  appearance: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  padding: 0 7px 0 0;
+  background: token('color.background.panel.solid');
+  border: 1px solid token('color.border.neutral.subtle');
+  border-radius: token('radius.md');
+  overflow: hidden;
+  cursor: pointer;
+  text-align: left;
+  font: inherit;
+  color: token('color.foreground.default');
+}
+
+/* The chip's pin is a sibling overlaid on the chip's right edge, not a child of it — a button
+   inside a button is invalid markup and breaks the outer control's accessible name. The wrapper is
+   what the lane grid lays out now, so it carries the chip's full width and its own `min-width: 0`
+   to keep the name's ellipsis working. */
+.compact-chip-wrap {
+  position: relative;
+  display: block;
+  min-width: 0;
+}
+
+.compact-chip-wrap .compact-chip {
+  width: 100%;
+}
+
+.compact-chip-pin {
+  position: absolute;
+  top: 50%;
+  right: 3px;
+  transform: translateY(-50%);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border: none;
+  border-radius: token('radius.md');
+  background: token('color.background.panel.solid');
+  color: token('color.foreground.subtle');
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity token('motion.duration.short') token('motion.easing.standard');
+}
+
+.compact-chip-wrap:hover .compact-chip-pin,
+.compact-chip-pin:focus-visible,
+.compact-chip-pin.is-pinned {
+  opacity: 1;
+}
+
+.compact-chip-pin.is-pinned {
+  color: token('color.foreground.info.default');
+}
+
+.compact-chip-pin svg {
+  width: 11px;
+  height: 11px;
+}
+
+/* A pinned chip stays legible while the canvas traces something else — it is holding a path open,
+   so dimming it would hide the very thing the reader asked to keep. */
+.compact-chip.is-pinned {
+  border-color: token('color.foreground.info.default');
+}
+
+.compact-chip.is-pinned.is-dim {
+  opacity: 1;
+}
+
+.compact-chip-rail {
+  width: 3px;
+  align-self: stretch;
+  flex: none;
+  border-radius: token('radius.md') 0 0 token('radius.md');
+  background: token('color.foreground.neutral.default');
+}
+
+.compact-chip--success .compact-chip-rail { background: token('color.foreground.success.default'); }
+.compact-chip--warning .compact-chip-rail { background: token('color.foreground.warning.default'); }
+.compact-chip--danger .compact-chip-rail { background: token('color.foreground.danger.default'); }
+.compact-chip--info .compact-chip-rail { background: token('color.foreground.info.default'); }
+
+.compact-chip-name {
+  flex: 1;
+  min-width: 0;
+  font-size: 11px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Same meaning as the detailed card's own worker-alert badge, at chip scale: a real per-worker
+   connector fault, distinct from whatever the status rail is already saying. */
+.compact-chip-alert {
+  flex: none;
+  font-family: token('core.fontFamily.mono');
+  font-size: 9px;
+  font-weight: 700;
+  line-height: 1;
+  padding: 2px 4px;
+  border-radius: token('radius.md');
+  background: token('color.background.danger.subtle');
+  color: token('color.foreground.danger.default');
+}
+
+.compact-chip:hover,
+.compact-chip:focus-visible {
+  border-color: token('color.border.accent.strong');
+  outline: none;
+}
+
+/* Tracing: the pointed-at component's path stays fully opaque, everything else recedes. Opacity
+   rather than display, so nothing reflows and the wires stay measured against a stable layout. */
+.compact-chip.is-dim {
+  opacity: 0.18;
+}
+
+.compact-chip.is-lit {
+  border-color: token('color.border.accent.strong');
+  box-shadow: 0 0 0 2px token('color.background.accent.subtle');
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .compact-chip {
+    transition: opacity 120ms ease-out, box-shadow 120ms ease-out;
+  }
+}
+
+/* Routes rows are chips like every other lane's, so a rule reads as the same kind of object.
+   Stacked in one column rather than wrapped, because the order is real evaluation order — a rule's
+   position decides whether it ever sees an event — and because an incoming wire can then reach any
+   rule without crossing the lane. The ordinal on each chip keeps that order explicit even when a
+   filter hides the rules above it. */
+.compact-chips--routes {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.compact-routes-anchor {
+  display: block;
+  width: 100%;
+  height: 0;
+}
+
+.compact-chip-final {
+  flex: none;
+  font-family: token('core.fontFamily.mono');
+  font-size: 8.5px;
+  font-weight: 700;
+  line-height: 1;
+  padding: 2px 4px;
+  border-radius: token('radius.md');
+  background: token('color.background.accent.subtle');
+  color: token('color.foreground.accent.default');
+}
+
+.compact-chip--endroute {
+  border-style: dashed;
+  cursor: default;
+  color: token('color.foreground.subtle');
+}
+
+/* A quiet text link rather than a bordered button: the lane is a set of component boxes now, and
+   a full-width control under them read as the bottom of a panel. */
+.compact-routes-open {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  padding: 0;
+  font: inherit;
+  font-size: 10px;
+  color: token('color.foreground.placeholder');
+  cursor: pointer;
+  text-align: left;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  margin-top: 2px;
+}
+
+.compact-routes-open:hover,
+.compact-routes-open:focus-visible {
+  color: token('color.foreground.accent.default');
+}
+
+/* Evaluation order, kept visible on the chip itself. */
+.compact-chip-index {
+  flex: none;
+  font-family: token('core.fontFamily.mono');
+  font-size: 9px;
+  font-variant-numeric: tabular-nums;
+  color: token('color.foreground.placeholder');
+  min-width: 9px;
+  text-align: right;
+}
+
+.compact-empty {
+  font-size: 10.5px;
+  color: token('color.foreground.placeholder');
+  padding: 4px 2px;
+}
+
+.compact-hint {
+  margin: 0;
+  font-family: token('core.fontFamily.mono');
+  font-size: 10px;
+  color: token('color.foreground.placeholder');
+}
+
+/* ---- hover detail card ----
+   Everything the drawer would say about a component, minus what needs its own fetch. Portaled to
+   the body and positioned from the chip's measured box, because the canvas scrolls inside its own
+   `overflow` container and an absolutely-positioned child would be clipped by it. */
+.compact-hovercard {
+  position: fixed;
+  z-index: 60;
+  pointer-events: none;
+  max-width: 320px;
+  min-width: 210px;
+  padding: token('spacing.sm') token('spacing.md');
+  background: token('color.background.panel.solid');
+  border: 1px solid token('color.border.neutral.strong');
+  border-radius: token('radius.lg');
+  box-shadow: token('shadow.medium.down');
+}
+
+.compact-hovercard-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: token('spacing.sm');
+}
+
+.compact-hovercard-title {
+  font-size: 13px;
+  font-weight: 700;
+  color: token('color.foreground.default');
+  overflow-wrap: anywhere;
+}
+
+.compact-hovercard-status {
+  flex: none;
+  font-family: token('core.fontFamily.mono');
+  font-size: 9px;
+  font-weight: 600;
+  letter-spacing: 0.07em;
+  text-transform: uppercase;
+  color: token('color.foreground.neutral.default');
+}
+
+.compact-hovercard-status--success { color: token('color.foreground.success.default'); }
+.compact-hovercard-status--warning { color: token('color.foreground.warning.default'); }
+.compact-hovercard-status--danger { color: token('color.foreground.danger.default'); }
+.compact-hovercard-status--info { color: token('color.foreground.info.default'); }
+
+.compact-hovercard-kind {
+  font-family: token('core.fontFamily.mono');
+  font-size: 10px;
+  color: token('color.foreground.placeholder');
+  margin-bottom: token('spacing.xs');
+}
+
+.compact-hovercard-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  margin: 0;
+  padding-top: token('spacing.xs');
+  border-top: 1px solid token('color.border.neutral.subtle');
+}
+
+.compact-hovercard-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: token('spacing.md');
+}
+
+.compact-hovercard-row dt {
+  font-size: 11px;
+  color: token('color.foreground.subtle');
+}
+
+.compact-hovercard-row dd {
+  margin: 0;
+  font-family: token('core.fontFamily.mono');
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: token('color.foreground.default');
+  white-space: nowrap;
+}
+
+.compact-hovercard-note {
+  margin: token('spacing.xs') 0 0;
+  font-size: 11px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.compact-hovercard-note--danger { color: token('color.foreground.danger.default'); }
+.compact-hovercard-note--subtle { color: token('color.foreground.subtle'); }

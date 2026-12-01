@@ -37,25 +37,6 @@ interface StepInput {
 }
 
 /**
- * A component's raw `deriveHealth` (used everywhere else in this app, e.g. Signal Path)
- * marks *any* nonzero drop rate as `degraded`, regardless of whether that drop is an involuntary
- * failure or Cribl doing exactly what it's configured to do (trimming volume before a destination
- * to save on license/storage cost there). That distinction matters for Flow Explorer specifically:
- * this page's own `FlowSummary`/`IndividualFlow` health already deliberately has no `degraded`
- * state at all, precisely because a flow's own volume reduction isn't a health problem (see
- * `flowHealthFromVolume` in `topology.ts`) — but before this, the per-step boxes in the expanded
- * diagram still used the raw component health, so a flow whose row read "Healthy" with a plain
- * `▼15%` Reduction could expand into a diagram full of orange boxes for the exact same drops,
- * visually contradicting the row above it. Collapsing `degraded` into `good` here (Flow Explorer's
- * own diagram only — `deriveHealth` itself, and every other view built on it, is untouched) makes
- * the diagram consistent with the rest of this page's stance. `blocked` (real input, zero output)
- * and `nodata` stay meaningfully distinct — those are genuine problems, not expected trimming.
- */
-function flowExplorerDisplayHealth(health: HealthStatus): HealthStatus {
-  return health === 'degraded' ? 'good' : health;
-}
-
-/**
  * The real resolved chain for a flow — Source, an optional Pre-Processing Pipeline (only when the
  * Source's own config actually routes through one), Routes (skipped entirely for a QuickConnect
  * flow, which has no `routeIds` because it never touches Routes at all), every main Pipeline the
@@ -76,18 +57,14 @@ function resolveSteps(input: StepInput, nodesById: Map<string, GraphNode>, route
 
   if (input.prePipelineId) {
     const node = nodesById.get(`prePipeline:${input.prePipelineId}`);
-    steps.push({ id: `prePipeline:${input.prePipelineId}`, label: input.prePipelineId, health: node?.health ?? 'nodata', kind: 'pre' });
+    steps.push({ id: `prePipeline:${input.prePipelineId}`, label: input.prePipelineId, health: node?.health ?? 'inert', kind: 'pre' });
   }
 
   if (input.routeIds.length > 0 && routesNode) {
+    // Each rule's own status (green carrying / blue not / grey unused), never its targets'. With
+    // several contributing rules, the step says "carrying" if any of them is.
     const ruleHealths = input.routeIds.map((id) => routesNode.routeRuleHealth?.[id]).filter((h): h is HealthStatus => h !== undefined);
-    const worst = ruleHealths.includes('blocked')
-      ? 'blocked'
-      : ruleHealths.includes('degraded')
-        ? 'degraded'
-        : ruleHealths.includes('nodata')
-          ? 'nodata'
-          : (ruleHealths[0] ?? 'nodata');
+    const worst: HealthStatus = ruleHealths.includes('good') ? 'good' : ruleHealths.includes('idle') ? 'idle' : 'inert';
     // A generic "Routes" label was uninformative here: every flow that reaches this branch is
     // attributable to exactly one rule (the aggregate `resolveFlowSteps` call is only ever
     // actually rendered for a single-flow summary, which by definition has at most one route id;
@@ -103,22 +80,28 @@ function resolveSteps(input: StepInput, nodesById: Map<string, GraphNode>, route
       input.routeIds.length === 1 && input.routeIds[0] === END_ROUTE_ID
         ? 'endRoute'
         : (input.routeIds.length === 1 ? raw?.routes.find((r) => r.id === input.routeIds[0])?.name : undefined) ?? 'Routes';
-    steps.push({ id: 'routes', label, health: worst, kind: 'routes' });
+    steps.push({ id: 'routes', label, health: worst as HealthStatus, kind: 'routes' });
   }
 
   for (const pid of input.pipelineIds) {
     const node = nodesById.get(`pipeline:${pid}`);
-    steps.push({ id: `pipeline:${pid}`, label: pid, health: node?.health ?? 'nodata', kind: 'pipeline' });
+    steps.push({ id: `pipeline:${pid}`, label: pid, health: node?.health ?? 'inert', kind: 'pipeline' });
   }
 
   if (input.postPipelineId) {
     const node = nodesById.get(`postPipeline:${input.postPipelineId}`);
-    steps.push({ id: `postPipeline:${input.postPipelineId}`, label: input.postPipelineId, health: node?.health ?? 'nodata', kind: 'post' });
+    steps.push({ id: `postPipeline:${input.postPipelineId}`, label: input.postPipelineId, health: node?.health ?? 'inert', kind: 'post' });
   }
 
   if (destinationNode) steps.push({ id: destinationNode.id, label: destinationNode.label, health: destinationNode.health, kind: 'destination' });
 
-  return steps.map((step) => ({ ...step, health: flowExplorerDisplayHealth(step.health) }));
+  // Each step shows its component's real status, `degraded` included. This used to fold `degraded`
+  // into `good`, from before the component status model, when a volume drop alone could make a
+  // component degraded. Nothing does that now: `degraded` only ever means a real, partial failure
+  // (some Workers erroring, some runs failing, a Pipeline throwing errors while still forwarding),
+  // and hiding it here would contradict the flow row above, which already takes the worst of this
+  // chain.
+  return steps;
 }
 
 /** The aggregate chain for a whole `FlowSummary` row (every contributing rule's Route/Pipeline ids

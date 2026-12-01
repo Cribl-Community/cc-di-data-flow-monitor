@@ -205,7 +205,7 @@ export interface WorkerStatusRow {
    * Set only when rows from more than one real Destination have been concatenated into one list —
    * an Output Router's own rollup across its real targets. Left `undefined` for every single-Destination
    * caller (it's already named by the card/cell/node the badge is attached to), which
-   * `WorkerAlertBadge` uses to decide whether to show a "Destination" column at all.
+   * `NodeCardWorkerAlertBadge` uses to decide whether to show a "Destination" column at all.
    */
   destinationLabel?: string;
 }
@@ -220,7 +220,7 @@ function pqDetailOf(pq: RawWorkerPqStatus | undefined): WorkerPqDetail | undefin
  *  underlying failure text (e.g. "connect ECONNREFUSED 127.0.0.1:9997") that `message` alone
  *  doesn't include — see `RawStatusError`'s own doc comment for why `details` isn't trusted beyond
  *  its own `error` string field. Rendered as two separate lines wherever this app shows a worker's
- *  own error detail, not concatenated into one string — see `WorkerAlertBadge.tsx`/
+ *  own error detail, not concatenated into one string — see `NodeCardWorkerAlertBadge.tsx`/
  *  `NodeDetailPanel.tsx`. */
 interface WorkerErrorInfo {
   message: string;

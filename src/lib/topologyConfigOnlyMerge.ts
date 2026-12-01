@@ -73,6 +73,7 @@ export function mergeConfigOnlyMetrics(entries: { metrics: SignalPathMetrics; gr
 
   const byNodeId = new Map<string, ComponentStats>();
   const byRuleId = new Map<string, ComponentStats>();
+  const fallthroughEventsByRoutesId = new Map<string, number>();
 
   const rescopeSources = (sources: ComponentStats['sources'], groupId: string) =>
     sources.map((s) => ({
@@ -90,9 +91,14 @@ export function mergeConfigOnlyMetrics(entries: { metrics: SignalPathMetrics; gr
     for (const [ruleId, stats] of metrics.byRuleId) {
       byRuleId.set(`${groupId}::${ruleId}`, { ...stats, sources: rescopeSources(stats.sources, groupId) });
     }
+    // Routes node ids, rescoped the same way as every other node id above.
+    for (const [routesId, events] of metrics.fallthroughEventsByRoutesId ?? []) {
+      const rawId = routesId.slice('routes:'.length);
+      fallthroughEventsByRoutesId.set(`routes:${groupId}::${rawId}`, events);
+    }
   }
 
-  return { byNodeId, byRuleId };
+  return { byNodeId, byRuleId, fallthroughEventsByRoutesId };
 }
 
 /** Strips a node id's own `{kind}:` prefix, and — for a node from `mergeConfigOnlyGraphs`'s own

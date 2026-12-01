@@ -1,8 +1,10 @@
 import type { FlowSummary, GraphNode } from '../../lib/types';
 import { HEALTH_APPEARANCE, HEALTH_LABEL } from '../../lib/health';
-import { workerAlertSeverity, withWorkerAlert } from '../../hooks/useDestinationWorkerAlerts';
+import { workerAlertSeverity } from '../../hooks/useDestinationWorkerAlerts';
 import type { WorkerStatusRow } from '../../api/workers';
 import { FLOW_STEP_KIND_ORDER, resolveFlowSteps } from './resolveFlowSteps';
+import { applyWorkerAlert } from './flowExplanation';
+import type { FlowStepKind } from './resolveFlowSteps';
 
 interface PathGlyphProps {
   summary: FlowSummary;
@@ -17,7 +19,10 @@ interface PathGlyphProps {
   srcWorkerRows: WorkerStatusRow[] | undefined;
 }
 
-const WIDTH = 96;
+// Wide enough that the six stage slots read as separate positions rather than a cluster — the
+// dots are a legend for *where* a flow goes, and at 96px the middle four sat close enough together
+// to be hard to tell apart at a glance. The column width follows this (`--fe-col-path`).
+const WIDTH = 150;
 const HEIGHT = 20;
 const DOT_RADIUS = 4;
 const DOT_STROKE_WIDTH = 2;
@@ -40,6 +45,58 @@ const EDGE_MARGIN = DOT_RADIUS + DOT_STROKE_WIDTH / 2;
 const SLOT_COUNT = FLOW_STEP_KIND_ORDER.length;
 const SLOT_X = FLOW_STEP_KIND_ORDER.map((_, i) => EDGE_MARGIN + (i / (SLOT_COUNT - 1)) * (WIDTH - EDGE_MARGIN * 2));
 
+/** Short enough to sit under a 25px slot, and the same vocabulary the expanded chain's stage tags
+ *  use (`FLOW_STEP_KIND_LABEL`), abbreviated only where it has to be: ROUTES becomes RT. */
+const HEADER_LABEL: Record<FlowStepKind, string> = {
+  source: 'SRC',
+  pre: 'PRE',
+  routes: 'RT',
+  pipeline: 'PIPE',
+  post: 'POST',
+  destination: 'DEST',
+};
+
+/**
+ * The Path column's own heading: each stage's initials at exactly the x its dot would occupy.
+ *
+ * This replaces the word "Path", which named the column without explaining it. The dots were already
+ * positioned per stage rather than spread evenly (see `SLOT_X`), and that only pays off if a reader
+ * can tell which stage is which — including reading a *missing* dot as "this flow has no
+ * pre-processing" rather than as an unexplained gap.
+ */
+export function PathGlyphHeader() {
+  return (
+    <svg
+      width={WIDTH}
+      height={11}
+      className="flow-explorer-path-glyph-header"
+      role="img"
+      aria-label="Path stages, in order: Source, Pre-processing, Routes, Pipeline, Post-processing, Destination"
+    >
+      <title>Source · Pre-processing · Routes · Pipeline · Post-processing · Destination</title>
+      {FLOW_STEP_KIND_ORDER.map((kind, i) => {
+        // The first and last labels are wider than the margin their own dot sits in, so centring
+        // them on the slot pushed half of "DEST" past the svg's edge, where the browser clipped it.
+        // Anchoring the two ends inward keeps every label whole; the middle four stay centred on
+        // their dots, which is what makes the row read as a legend.
+        const isFirst = i === 0;
+        const isLast = i === FLOW_STEP_KIND_ORDER.length - 1;
+        return (
+          <text
+            key={kind}
+            x={isFirst ? 0 : isLast ? WIDTH : SLOT_X[i]}
+            y={8}
+            textAnchor={isFirst ? 'start' : isLast ? 'end' : 'middle'}
+            className="flow-explorer-path-glyph-header-label"
+          >
+            {HEADER_LABEL[kind]}
+          </text>
+        );
+      })}
+    </svg>
+  );
+}
+
 /**
  * The compact per-row abstraction of `resolveFlowSteps` — a hollow dot per real stage (Source,
  * Routes if this flow touches it, each Pipeline, Destination), all one color, matching the
@@ -50,10 +107,9 @@ const SLOT_X = FLOW_STEP_KIND_ORDER.map((_, i) => EDGE_MARGIN + (i / (SLOT_COUNT
  * `routeIds`, it never touches Routes) shows 2 dots, a Route-based row shows 4 — but each dot's
  * *position* is fixed per stage kind (see `SLOT_X` above), not spread evenly across whatever dots
  * happen to be present this row. A missing stage (e.g. no Pre-Processing) isn't skipped by
- * compressing its neighbors together — the single connecting `<line>` already spans straight from
- * the first present dot's slot to the last present dot's slot, so it naturally extends across a
- * missing stage's gap to the next real one, per direct feedback ("extend the line till the next
- * dot").
+ * compressing its neighbors together — the segment simply runs from the last present dot's slot to
+ * the next present one, so it naturally extends across a missing stage's gap, per direct feedback
+ * ("extend the line till the next dot").
  *
  * The Source and Destination dots are the deliberate exceptions to "all one color": a real
  * per-worker blocked signal (see `useDestinationWorkerAlerts`/`useSourceWorkerAlerts`) is a genuine
@@ -64,68 +120,47 @@ const SLOT_X = FLOW_STEP_KIND_ORDER.map((_, i) => EDGE_MARGIN + (i / (SLOT_COUNT
  * color.
  */
 export function PathGlyph({ summary, nodesById, routesNode, destWorkerRows, srcWorkerRows }: PathGlyphProps) {
-  const steps = resolveFlowSteps(summary, nodesById, routesNode);
+  // Worker alerts applied the same way the drilldown applies them, so a dot and the chip below it
+  // are derived from exactly the same health value.
+  const destSeverity = workerAlertSeverity(destWorkerRows);
+  const srcSeverity = workerAlertSeverity(srcWorkerRows);
+  const steps = applyWorkerAlert(applyWorkerAlert(resolveFlowSteps(summary, nodesById, routesNode), 'destination', destSeverity), 'source', srcSeverity);
   if (steps.length === 0) return null;
 
   const positions = steps.map((step) => SLOT_X[FLOW_STEP_KIND_ORDER.indexOf(step.kind)]);
   const title = steps.map((s) => s.label).join(' → ');
   const rowHealth = summary.health;
-  const destSeverity = workerAlertSeverity(destWorkerRows);
-  // `summary.health` can already read `'blocked'` for a reason that has nothing to do with a
-  // genuine upstream problem: `topology.ts`'s own real per-worker "destination confirmed stuck"
-  // correction zeroes this flow's own `outEvents` before `flowHealthFromVolume` ever sees it (a
-  // deliberately *stronger* signal than the derived-ratio estimate it overrides — correct for the
-  // Reduction/volume figures, which should honestly read the destination isn't receiving anything).
-  // But that means the row's own "uniform" color — meant to represent genuine Source/Pipeline
-  // health, with the destination's own real fault isolated to just its own dot via `destHealth`
-  // below (see this component's own doc comment on why) — was itself already carrying that same
-  // destination-only fault, repainting every middle dot and the connecting line red purely because
-  // the very last hop is stuck. `destSeverity === 'all'` (every real worker reports this
-  // Destination `Red`) is the same real signal `isDestinationStuck` is built from, so it's a
-  // reliable proxy for "this block is the destination's own fault" without needing the
-  // (unavailable here) pre-correction volume numbers — relaxes the uniform color back to `'good'`
-  // in exactly that case, leaving every other cause of `'blocked'` (a real upstream drop, or a
-  // destination that's merely `'partial'`ly down) to still read as blocked, unchanged.
-  const midHealth = rowHealth === 'blocked' && destSeverity === 'all' ? 'good' : rowHealth;
-  const appearance = HEALTH_APPEARANCE[midHealth];
-  // Both endpoints escalate from `midHealth`, not raw `rowHealth` — for the destination dot this
-  // makes no visible difference (`destSeverity === 'all'` forces `'blocked'` either way, via
-  // `worseOf`), but for the Source dot it matters: with `rowHealth` as the base, a Source with no
-  // real alert of its own (`severity === 'none'`, which leaves the base untouched) would still
-  // inherit the same destination-caused `'blocked'` this component exists to *not* spread beyond
-  // the one dot that's actually at fault.
-  const destHealth = withWorkerAlert(midHealth, destSeverity);
-  const destAppearance = HEALTH_APPEARANCE[destHealth];
-  const srcHealth = withWorkerAlert(midHealth, workerAlertSeverity(srcWorkerRows));
-  const srcAppearance = HEALTH_APPEARANCE[srcHealth];
-
   return (
     <svg width={WIDTH} height={HEIGHT} className="flow-explorer-path-glyph" role="img" aria-label={`${title} (${HEALTH_LABEL[rowHealth]})`}>
       <title>{title}</title>
-      <line
-        x1={positions[0]}
-        y1={HEIGHT / 2}
-        x2={positions[positions.length - 1]}
-        y2={HEIGHT / 2}
-        className={`flow-explorer-path-glyph-line flow-explorer-path-glyph-line--${appearance}`}
-      />
-      {steps.map((step, i) => {
-        const isDest = step.kind === 'destination';
-        const isSrc = step.kind === 'source';
-        const stepHealth = isDest ? destHealth : isSrc ? srcHealth : rowHealth;
-        const stepAppearance = isDest ? destAppearance : isSrc ? srcAppearance : appearance;
-        return (
-          <circle
-            key={step.id}
-            cx={positions[i]}
-            cy={HEIGHT / 2}
-            r={DOT_RADIUS}
-            className={`flow-explorer-path-glyph-dot flow-explorer-path-glyph-dot--${stepAppearance}`}
-          >
-            {(isDest || isSrc) && stepHealth !== rowHealth && <title>{`${step.label} (${HEALTH_LABEL[stepHealth]})`}</title>}
-          </circle>
-        );
-      })}
+      {/* One line per hop, not one line across the row.
+          A single span had no one status to be — every dot carries its own component's colour, so
+          painting the whole line the row's turned a healthy stretch red whenever the flow as a whole
+          was failing. It was drawn neutral instead, which was honest but said nothing.
+          Per segment, each line has exactly one status to be: the component it arrives at, the same
+          rule the drilldown's own connectors follow, drawn in the same colour as them (one grouped
+          CSS rule covers both, so the row and its own drilldown cannot disagree). */}
+      {positions.slice(0, -1).map((x, i) => (
+        <line
+          key={`hop-${steps[i].id}`}
+          x1={x}
+          y1={HEIGHT / 2}
+          x2={positions[i + 1]}
+          y2={HEIGHT / 2}
+          className={`flow-explorer-path-glyph-line flow-explorer-path-glyph-line--${HEALTH_APPEARANCE[steps[i + 1].health]}`}
+        />
+      ))}
+      {steps.map((step, i) => (
+        <circle
+          key={step.id}
+          cx={positions[i]}
+          cy={HEIGHT / 2}
+          r={DOT_RADIUS}
+          className={`flow-explorer-path-glyph-dot flow-explorer-path-glyph-dot--${HEALTH_APPEARANCE[step.health]}`}
+        >
+          <title>{`${step.label} (${HEALTH_LABEL[step.health]})`}</title>
+        </circle>
+      ))}
     </svg>
   );
 }

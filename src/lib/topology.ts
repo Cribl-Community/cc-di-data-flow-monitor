@@ -1,11 +1,38 @@
 import type {
+  RawInput,
   RawPipeline,
   RawStatusEntry,
   RawTopologyBundle,
 } from '../api/topology';
 import type { NodeVolumeTotals } from '../api/metrics';
-import { ALL_GROUPS_ID, type FlowGraph, type FlowSummary, type GraphEdge, type GraphNode, type HealthStatus, type IndividualFlow, type PqStatus, type VolumeUnit } from './types';
+import {
+  ALL_GROUPS_ID,
+  strongestEvidence,
+  type EvidenceTier,
+  type FlowGraph,
+  type FlowSummary,
+  type GraphEdge,
+  type GraphNode,
+  type HealthStatus,
+  type IndividualFlow,
+  type PqStatus,
+  type VolumeUnit,
+} from './types';
 import { criblConfigPath } from './criblLinks';
+import { HEALTH_RANK } from './health';
+import {
+  countedFailureTier,
+  deriveComponentStatus,
+  deriveRouteStatus,
+  flagFailureTier,
+  forwardingFailureTier,
+  isUnconditionalMatchFilter,
+  markWiredNodes,
+} from './componentStatus';
+import { configRoutePathsForSource } from './routeConfigMatch';
+import { canonicalizeBreakdown } from './metricsKeys';
+import { assessCadence, type CadenceVerdict } from './sourceCadence';
+import type { ArrivalHistory } from '../api/metrics';
 
 export interface VolumeData {
   /** Which unit `sourceTotals`/`destTotals` (as opposed to `*Other`) were fetched in. */
@@ -35,6 +62,22 @@ export interface VolumeData {
    * populated regardless of which one drives the current view.
    */
   routeSourceBreakdownOther: Record<string, Record<string, number>>;
+  /**
+   * The same route+input split, fetched over the widest window the metrics store holds, and read
+   * for its **keys only** — which Sources feed which rules. See `fetchRouteSourceAttribution`.
+   *
+   * This is the separation of attribution from volume: the two questions have different natural
+   * horizons, and answering both from the selected window made the graph's *structure* change with
+   * the top bar. Every number below still comes from the selected window.
+   */
+  routeSourceAttribution: Record<string, Record<string, number>>;
+  /**
+   * Per-Source arrival history over the full retained metrics window — deliberately *not* the
+   * selected time range (see `fetchArrivalHistory`). Feeds idle/overdue detection for Sources that
+   * run on a rhythm. Optional: when absent (the query failed, or a caller that doesn't need it),
+   * every Source falls back to the original no-volume-means-nodata behaviour.
+   */
+  arrivalHistory?: ArrivalHistory;
 }
 
 const ZERO_TOTALS: NodeVolumeTotals = { in: 0, out: 0, dropped: 0 };
@@ -63,8 +106,8 @@ function pqStatusOf(entry: RawStatusEntry | undefined): PqStatus | undefined {
  * Deliberately does *not* derive `degraded` from a nonzero drop count (or a `Yellow` operational
  * status) anymore, per explicit direction — a component dropping some events isn't necessarily a
  * problem (Cribl trimming volume before a Destination to save on license/storage cost is expected,
- * intentional behavior, the same reasoning `flowHealthFromVolume` below already applies to a
- * flow's own health), and treating every drop as "degraded" read as false-positive-prone. `dropped`
+ * intentional behavior, the same reasoning `flowStatus` below applies to a flow's own health),
+ * and treating every drop as "degraded" read as false-positive-prone. `dropped`
  * stays in the signature (several call sites still need it for `received`'s own math, e.g. a
  * Destination's `received = out + dropped`) but no longer affects the returned status — the *only*
  * source of a real `degraded` result anywhere in this app now is `withWorkerAlert`'s own partial
@@ -72,16 +115,66 @@ function pqStatusOf(entry: RawStatusEntry | undefined): PqStatus | undefined {
  * rather than something inferred from a drop count.
  */
 function deriveHealth(opts: {
+  /** Inbound volume this window. For a Source this *is* its data; for anything that forwards it's
+   *  the left-hand side of the `in > 0 && out == 0` total-failure rule. */
   received: number;
+  /** Outbound volume this window — what a forwarding component actually delivered. Equal to
+   *  `received` for a Source, which forwards nothing of its own. */
   sent: number;
   dropped: number;
+  /** Cribl's own health flag, for the kinds whose only failure signal is a flag rather than a
+   *  count (push and streaming Sources, Destinations). */
   opHealth?: 'Green' | 'Yellow' | 'Red' | 'Unknown';
+  /** Turned off in Cribl's config. */
+  disabled?: boolean;
+  /** Wired into a flow. Defaults to `true`: most call sites are building a node precisely because
+   *  config connects it to something, and the few that genuinely can't tell say so explicitly. */
+  wired?: boolean;
+  /** True for anything that forwards events onward — Pipelines, Destinations, Output Routers — and
+   *  false for a Source. Selects whether the `in > 0 && out == 0` override applies. */
+  forwards?: boolean;
+  /** Pipelines only: real `pipe.err_events`. Any at all is a failure — orange while still
+   *  forwarding, red when nothing is. */
+  errorEvents?: number;
+  /**
+   * Supplied only for Sources. No longer decides the colour — under the component status model a
+   * Source that has silently stopped being run produces no failure, because nothing was attempted,
+   * so it is idle rather than degraded (see CLAUDE.md). Retained here because the drawer still
+   * words its explanation from it.
+   */
+  cadence?: CadenceVerdict;
 }): HealthStatus {
-  const { received, sent, opHealth } = opts;
-  if (received <= 0) return 'nodata';
-  if (opHealth === 'Red') return 'blocked';
-  if (sent <= 0) return 'blocked';
-  return 'good';
+  const { received, sent, opHealth, disabled, wired = true, forwards = false, errorEvents } = opts;
+
+  const failures = forwards
+    ? // `in > 0 && out == 0` outranks the flag: for a forwarding component, success is measured in
+      // delivered data, not in a connector that merely isn't complaining.
+      forwardingFailureTier({ inEvents: received, outEvents: sent, errorEvents })
+    : flagFailureTier(opHealth);
+
+  // A forwarding component whose volume looks fine can still have a flag saying otherwise; take the
+  // worse of the two readings rather than letting either mask the other.
+  const flagTier = forwards ? flagFailureTier(opHealth) : 'unknown';
+  const tier =
+    failures === 'total' || flagTier === 'total'
+      ? 'total'
+      : failures === 'partial' || flagTier === 'partial'
+        ? 'partial'
+        : failures === 'none' || flagTier === 'none'
+          ? 'none'
+          : 'unknown';
+
+  const hasData = forwards ? sent > 0 : received > 0;
+
+  return deriveComponentStatus({
+    enabled: !disabled,
+    wired,
+    failures: tier,
+    // A success is evidenced by data having moved. For a forwarding component that is delivery; for
+    // a Source it is arrival. Nothing else here can count units, so this is the whole test.
+    anySuccess: hasData,
+    hasData,
+  });
 }
 
 /**
@@ -95,8 +188,12 @@ function deriveHealth(opts: {
  * always at least one whenever this matters) instead of a hardcoded value fixes the whole class.
  */
 function worstOf(statuses: HealthStatus[]): HealthStatus {
-  const rank: Record<HealthStatus, number> = { blocked: 3, degraded: 2, nodata: 1, good: 0 };
-  if (statuses.length === 0) return 'nodata';
+  // Shared with `lib/health.ts` rather than redeclared. This map used to be a second, hand-kept
+  // copy of the same ranking — precisely the kind of drift the bug described above came from, and
+  // adding a fifth status made keeping two copies in step a live hazard rather than a theoretical
+  // one.
+  const rank = HEALTH_RANK;
+  if (statuses.length === 0) return 'inert';
   let worst = statuses[0];
   for (const s of statuses) {
     if (rank[s] > rank[worst]) worst = s;
@@ -179,10 +276,60 @@ class EdgeBuilder {
  * specifically, never bytes: a `FlowSummary`/`IndividualFlow` carries both units at once and
  * health has to mean the same thing regardless of which one the top toggle currently shows.
  */
-function flowHealthFromVolume(inEvents: number, outEvents: number): HealthStatus {
-  if (inEvents <= 0) return 'nodata';
-  if (outEvents <= 0) return 'blocked';
-  return 'good';
+
+/**
+ * A flow's health, with its Source's own cadence taken into account when nothing flowed.
+ *
+ * Without this, Flow Explorer silently reproduced the exact bug the `idle` status was introduced to
+ * fix, on its own page: a flow fed by a Collector resting between runs has zero volume in the
+ * window, so `flowHealthFromVolume` called it `nodata` and the default `'active'` filter hid the
+ * row — even while Signal Path correctly showed that same Source as blue. Confirmed by harness:
+ * every idle and overdue Source's flow was hidden in the table while the one Source with real
+ * volume showed.
+ *
+ * If a Source is quiet on schedule then so is the flow it feeds; if the Source has missed its
+ * schedule then that flow is a real problem. Only ever consulted when there's genuinely no
+ * volume — a blocked or healthy flow is a directly observed fact and outranks any inference.
+ */
+function flowStatus(opts: {
+  inEvents: number;
+  outEvents: number;
+  nodesById: Map<string, GraphNode>;
+  /** Every component this pairing actually passes through, in order. */
+  chainNodeIds: readonly (string | undefined)[];
+}): HealthStatus {
+  const { inEvents, outEvents, nodesById, chainNodeIds } = opts;
+  const source = nodesById.get(chainNodeIds[0] ?? '');
+  const destination = nodesById.get(chainNodeIds[chainNodeIds.length - 1] ?? '');
+
+  // What this one pairing did on its own terms. `forwards: true` because a flow is judged
+  // end-to-end: events entering it and none arriving is a failure of the flow, which is the same
+  // `in > 0 && out == 0` rule every forwarding component obeys.
+  const own = deriveComponentStatus({
+    enabled: !(source?.disabled ?? false) && !(destination?.disabled ?? false),
+    wired: (source?.wired ?? true) && (destination?.wired ?? true),
+    failures: forwardingFailureTier({ inEvents, outEvents }),
+    anySuccess: outEvents > 0,
+    hasData: outEvents > 0,
+  });
+
+  // Then escalated by anything along the chain that is itself in trouble — the same inheritance
+  // Routes use. A flow whose Destination is failing is a failing flow even if this particular
+  // pairing's own counters happen to look quiet, and without this the row would contradict the
+  // component cards the reader can see right next to it.
+  const chain = chainNodeIds
+    .map((id) => (id === undefined ? undefined : nodesById.get(id)?.health))
+    .filter((h): h is HealthStatus => h !== undefined);
+
+  // Escalation only — `failed` and `degraded`, nothing else. This used to reduce over the whole
+  // chain by `HEALTH_RANK`, where `good` (2) outranks `inert` (0), so a *healthy* neighbour would
+  // promote a quiet pairing upward rather than only a troubled one dragging it down. Nothing hit
+  // that before: a pair with no volume had no row here at all, because the route+input query drops
+  // rows at or below zero. Separating attribution from volume created exactly such a row, and it
+  // rendered as "Processing" against an IN of 0B — the flow claiming to be working because the
+  // Destination it points at is busy with somebody else's traffic.
+  const trouble = chain.filter((h) => h === 'failed' || h === 'degraded');
+  return trouble.reduce<HealthStatus>((worst, h) => (HEALTH_RANK[h] > HEALTH_RANK[worst] ? h : worst), own);
 }
 
 interface FlowSummaryAccumulator {
@@ -198,6 +345,7 @@ interface FlowSummaryAccumulator {
   prePipelineId?: string;
   postPipelineId?: string;
   flows: IndividualFlow[];
+  evidence: EvidenceTier;
 }
 
 /**
@@ -254,6 +402,8 @@ class FlowSummaryBuilder {
     chainPipelineIds?: string[];
     prePipelineId?: string;
     postPipelineId?: string;
+    /** How this contribution's path is known. See `EvidenceTier`. */
+    evidence: EvidenceTier;
   }): void {
     const key = `${opts.sourceId}=>${opts.destinationId}`;
     let acc = this.map.get(key);
@@ -271,6 +421,9 @@ class FlowSummaryBuilder {
         prePipelineId: opts.prePipelineId,
         postPipelineId: opts.postPipelineId,
         flows: [],
+        // Starts weakest and is raised by each contribution, so the pair ends up with the strongest
+        // evidence any one of its rules gave it.
+        evidence: 'configured',
       };
       this.map.set(key, acc);
     }
@@ -280,13 +433,24 @@ class FlowSummaryBuilder {
     acc.inBytes = Math.max(acc.inBytes, opts.inBytes);
     acc.outEvents += opts.outEvents;
     acc.outBytes += opts.outBytes;
+    acc.evidence = strongestEvidence(acc.evidence, opts.evidence);
     if (opts.routeId) acc.routeIds.add(opts.routeId);
     if (opts.pipelineId) acc.pipelineIds.add(opts.pipelineId);
     for (const pid of opts.chainPipelineIds ?? []) acc.pipelineIds.add(pid);
     acc.flows.push({
       id: opts.routeId ?? `quickconnect:${acc.flows.length}`,
       label: opts.flowLabel,
-      health: flowHealthFromVolume(opts.inEvents, opts.outEvents),
+      evidence: opts.evidence,
+      // Same model as the aggregate above, on this one contributor's own counters. No chain
+      // inheritance here: an individual flow is a single rule's contribution, and the aggregate it
+      // sits under is what carries the end-to-end verdict.
+      health: deriveComponentStatus({
+        enabled: true,
+        wired: true,
+        failures: forwardingFailureTier({ inEvents: opts.inEvents, outEvents: opts.outEvents }),
+        anySuccess: opts.outEvents > 0,
+        hasData: opts.outEvents > 0,
+      }),
       inEvents: opts.inEvents,
       outEvents: opts.outEvents,
       inBytes: opts.inBytes,
@@ -297,9 +461,84 @@ class FlowSummaryBuilder {
     });
   }
 
-  build(nodesById: Map<string, GraphNode>, unit: VolumeUnit): FlowSummary[] {
-    return [...this.map.entries()].map(([key, acc]) => {
-      const { inEvents, outEvents, inBytes, outBytes } = acc;
+  /**
+   * @param measuredOutByDest Each Destination's own real `total.out_*`, keyed by node id — the
+   *   figure Cribl's own monitoring reports for it, and the figure Signal Path's card shows. Absent
+   *   entries are Destinations Cribl reported nothing for, whose rows are left exactly as derived
+   *   (unmeasured is not empty).
+   */
+  build(
+    nodesById: Map<string, GraphNode>,
+    unit: VolumeUnit,
+    measuredOutByDest?: Map<string, { events: number; bytes: number }>,
+  ): FlowSummary[] {
+    const entries = [...this.map.entries()];
+
+    /**
+     * A row's OUT was derived independently — its own IN scaled by each stage's observed ratio — so
+     * the rows feeding one Destination could sum to a number Cribl never reported for it. Most
+     * visibly on a blocked Destination: Cribl measured zero leaving, while the rows still claimed
+     * delivery, so the same app said "nothing is being sent" on one page and "17.8K delivered" on
+     * another.
+     *
+     * The measured total is the anchor, because it is what Cribl's monitoring shows. Each row keeps
+     * its *relative* share — scaled against the derived sum, so a pair through a heavily-reducing
+     * Pipeline still receives less than one through a passthrough — and only the total is corrected.
+     *
+     * It only ever scales **down**. A Destination measured as sending *more* than the rows derived
+     * is reporting traffic no row accounts for — the same unattributed volume the IN side already
+     * has — and stretching the known rows to absorb it would invent attribution, which this app
+     * refuses to do anywhere else. Caught by the totals harness: without this the catch-all
+     * Destination's unattributed surplus was pushed onto the few rows that did exist, and Flow
+     * Explorer reported 632MB leaving against 352MB arriving.
+     *
+     * This affects display only: Cribl's licence is ingest-based (`inBytes - exemptedLicenseInBytes`,
+     * see `hooks/useLicenseConsumption.ts`), so what does or doesn't leave a Destination never
+     * changes what is billed.
+     */
+    const scale = new Map<string, { events: number; bytes: number }>();
+    if (measuredOutByDest) {
+      const derived = new Map<string, { events: number; bytes: number }>();
+      for (const [, acc] of entries) {
+        const d = derived.get(acc.destinationId) ?? { events: 0, bytes: 0 };
+        derived.set(acc.destinationId, { events: d.events + acc.outEvents, bytes: d.bytes + acc.outBytes });
+      }
+      // 1 means "leave it alone": nothing was derived to scale, or the Destination measured at least
+      // as much as the rows already claim.
+      const shrink = (measured: number, derivedTotal: number) => (derivedTotal > 0 && measured < derivedTotal ? measured / derivedTotal : 1);
+      for (const [destId, measured] of measuredOutByDest) {
+        const d = derived.get(destId);
+        if (!d) continue;
+        const events = shrink(measured.events, d.events);
+        const bytes = shrink(measured.bytes, d.bytes);
+        if (events < 1 || bytes < 1) scale.set(destId, { events, bytes });
+      }
+    }
+
+    return entries.map(([key, acc]) => {
+      const factor = scale.get(acc.destinationId);
+      const apportion = (own: { outEvents: number; outBytes: number }) =>
+        factor ? { outEvents: own.outEvents * factor.events, outBytes: own.outBytes * factor.bytes } : { outEvents: own.outEvents, outBytes: own.outBytes };
+
+      const { inEvents, inBytes } = acc;
+      const { outEvents, outBytes } = apportion(acc);
+      // Each contributing flow is apportioned the same way, so the expanded breakdown still adds up
+      // to the row above it, and its own status is re-derived from the corrected figures rather than
+      // the pre-apportionment ones it was given when it was recorded.
+      const flows = acc.flows.map((flow) => {
+        const scaled = apportion(flow);
+        return {
+          ...flow,
+          ...scaled,
+          health: deriveComponentStatus({
+            enabled: true,
+            wired: true,
+            failures: forwardingFailureTier({ inEvents: flow.inEvents, outEvents: scaled.outEvents }),
+            anySuccess: scaled.outEvents > 0,
+            hasData: scaled.outEvents > 0,
+          }),
+        };
+      });
       const inForUnit = unit === 'events' ? inEvents : inBytes;
       const outForUnit = unit === 'events' ? outEvents : outBytes;
       return {
@@ -309,7 +548,19 @@ class FlowSummaryBuilder {
         destinationId: acc.destinationId,
         destinationLabel: nodesById.get(acc.destinationId)?.label ?? rawIdOf({ id: acc.destinationId, kind: 'destination' }),
         workerGroupId: acc.workerGroupId,
-        health: flowHealthFromVolume(inEvents, outEvents),
+        health: flowStatus({
+          inEvents,
+          // Apportioned, so a Destination Cribl measured as sending nothing reads blocked here too.
+          outEvents,
+          nodesById,
+          chainNodeIds: [
+            acc.sourceId,
+            acc.prePipelineId ? `prePipeline:${acc.prePipelineId}` : undefined,
+            ...[...acc.pipelineIds].map((pid) => `pipeline:${pid}`),
+            acc.postPipelineId ? `postPipeline:${acc.postPipelineId}` : undefined,
+            acc.destinationId,
+          ],
+        }),
         // "Enabled" for a flow means both real endpoints are turned on in Cribl's own config —
         // either one being disabled means this pairing can't structurally carry real traffic
         // regardless of what any rule between them does.
@@ -323,7 +574,8 @@ class FlowSummaryBuilder {
         pipelineIds: [...acc.pipelineIds],
         prePipelineId: acc.prePipelineId,
         postPipelineId: acc.postPipelineId,
-        flows: acc.flows,
+        evidence: acc.evidence,
+        flows,
       };
     });
   }
@@ -350,20 +602,6 @@ const UNREACHABLE_SOURCE_SENTINEL = 'source:__structurally_unreachable__';
  * a second, possibly-drifting string literal).
  */
 export const END_ROUTE_ID = '__end_route__';
-
-/**
- * True when this filter is Cribl's own convention for "match every event" — an absent filter, or
- * the literal string `"true"` (confirmed against this project's own established display
- * convention, `NodeCard.tsx`'s `rule.filter || 'true'`, and the user's own description: "A filter
- * of 'true' mean all events..."). Deliberately a plain string check, not real expression
- * evaluation — this app has never evaluated Cribl's own JS-like filter syntax and doesn't start
- * here; an unusual-but-equivalent expression (e.g. `"1==1"`) simply won't be recognized, which
- * only means the optimization below doesn't kick in for that rule — the safe direction to miss in,
- * never the unsafe one (it can only fail to prove unreachability, never wrongly prove it).
- */
-function isUnconditionalMatchFilter(filter: string | undefined): boolean {
-  return !filter || filter.trim() === 'true';
-}
 
 /** First enabled `chain` function in a Pipeline's function list, if any. */
 function findChainTarget(pipeline: RawPipeline): string | undefined {
@@ -400,21 +638,8 @@ export function metricsKey(type: string, id: string): string {
  * multiple pairings (or a Destination's multiple Sources) stays correct as-is — only aggregating
  * IN across more than one `FlowSummary` row needs this dedup.
  */
-export function sumUniqueSourceIn(summaries: Iterable<{ sourceId: string }>, nodesById: Map<string, GraphNode>, unit: VolumeUnit): number {
-  const seen = new Set<string>();
-  let total = 0;
-  for (const s of summaries) {
-    if (seen.has(s.sourceId)) continue;
-    seen.add(s.sourceId);
-    const node = nodesById.get(s.sourceId);
-    if (!node) continue;
-    total += unit === 'bytes' ? (node.metrics.inBytes ?? 0) : (node.metrics.inEvents ?? 0);
-  }
-  return total;
-}
-
 export function buildFlowGraph(bundle: RawTopologyBundle, volumes: VolumeData, stuckDestinationIds: ReadonlySet<string> = EMPTY_STUCK_SET): FlowGraph {
-  const { groupId, routeTables, pipelines, inputs, outputs, inputStatus, outputStatus } = bundle;
+  const { groupId, routeTables, pipelines, inputs, outputs, inputStatus, outputStatus, collectorHealth } = bundle;
   const {
     unit,
     sourceTotals,
@@ -424,12 +649,25 @@ export function buildFlowGraph(bundle: RawTopologyBundle, volumes: VolumeData, s
     routeTotals,
     routeTotalsOther,
     pipelineTotals,
-    routeSourceBreakdown,
-    routeSourceBreakdownOther,
+    routeSourceBreakdown: routeSourceBreakdownRaw,
+    routeSourceBreakdownOther: routeSourceBreakdownOtherRaw,
+    routeSourceAttribution: routeSourceAttributionRaw,
+    arrivalHistory,
   } = volumes;
   // Route bytes, regardless of which unit is currently selected — same idea as `eventsAndBytes`
   // below, just for `fetchRouteVolumeTotals`'s two calls instead of the endpoint ones.
   const routeBytesTotals = unit === 'bytes' ? routeTotals : routeTotalsOther;
+  const routeEventTotals = unit === 'events' ? routeTotals : routeTotalsOther;
+  // Some Source types are reported at the Route level under a longer key than their canonical
+  // `type:id` — see `metricsKeys.ts`. Resolved once, here, so the FINAL cascade and every consumer
+  // below keep working in canonical keys.
+  const knownInputKeys = new Set(inputs.map((i) => metricsKey(i.type, i.id)));
+  const routeSourceBreakdown = canonicalizeBreakdown(routeSourceBreakdownRaw, knownInputKeys);
+  const routeSourceBreakdownOther = canonicalizeBreakdown(routeSourceBreakdownOtherRaw, knownInputKeys);
+
+  // Canonicalised with the same key rules as the volume breakdowns — the two must resolve a Source
+  // identically or attribution would name keys the volume lookup can never match.
+  const routeSourceAttribution = canonicalizeBreakdown(routeSourceAttributionRaw, knownInputKeys);
   const routeSourceBreakdownEvents = unit === 'events' ? routeSourceBreakdown : routeSourceBreakdownOther;
   const routeSourceBreakdownBytes = unit === 'bytes' ? routeSourceBreakdown : routeSourceBreakdownOther;
   // Which of the two fetched totals maps actually corresponds to bytes, regardless of which unit
@@ -451,6 +689,31 @@ export function buildFlowGraph(bundle: RawTopologyBundle, volumes: VolumeData, s
   const outputsById = new Map(outputs.map((o) => [o.id, o]));
   /** metricsKey(type,id) -> bare Source id, for translating route-source-breakdown keys back to node ids. */
   const inputIdByMetricsKey = new Map(inputs.map((i) => [metricsKey(i.type, i.id), i.id]));
+
+  /**
+   * A Source's operational health, from whichever signal that *kind* of Source actually has.
+   *
+   * Push and Internal Sources have a `/system/status/inputs` entry with Cribl's own Green/Yellow/
+   * Red rollup. Collectors have none at all — confirmed live: with a real Collector running,
+   * `/system/status/inputs` still returned only the 22 push/internal Sources — so their equivalent
+   * comes from run history instead (`api/collectors.ts`'s `summarizeCollectorRuns`), which is
+   * genuinely a better signal for a Pull Source: real per-run failed-task counts rather than a
+   * connector-liveness rollup that would mean little for something that only exists while a
+   * scheduled job is actually executing. Both resolve to the same four-value vocabulary, so
+   * `deriveHealth` consumes either one unchanged.
+   */
+  function sourceOpHealth(input: RawInput, status: RawStatusEntry | undefined): 'Green' | 'Yellow' | 'Red' | 'Unknown' | undefined {
+    return input.type === 'collection' ? collectorHealth.get(input.id)?.health : opHealthOf(status);
+  }
+
+  /**
+   * This Source's cadence situation, or `undefined` when arrival history wasn't fetched. Keyed by
+   * `metricsKey`, matching how every other per-Source metrics lookup in this function resolves.
+   */
+  function sourceCadence(input: RawInput): CadenceVerdict | undefined {
+    if (!arrivalHistory) return undefined;
+    return assessCadence(input, arrivalHistory.arrivalsByKey[metricsKey(input.type, input.id)], arrivalHistory);
+  }
 
   /**
    * The built-in "default" output is an exception destination, not a real terminus of its own — a
@@ -483,10 +746,42 @@ export function buildFlowGraph(bundle: RawTopologyBundle, volumes: VolumeData, s
   const edges = new EdgeBuilder();
   const flowSummaries = new FlowSummaryBuilder();
 
+  /**
+   * What the upstream stage handed each Destination or Output Router, by output id — its IN.
+   * Accumulated from each rule's per-source chain values (the same figures its flow rows carry,
+   * before any stuck-Destination correction) and from each QuickConnect leg, then applied once every
+   * route table has been walked. A rule only contributes if Cribl measured it sending something:
+   * otherwise a shared Pipeline's aggregate ratio could credit a rule whose own events it dropped,
+   * and that phantom IN would turn a Destination red for nothing.
+   */
+  const destUpstreamEvents = new Map<string, number>();
+  /** The byte counterpart, added for the Output Router correction — a router's own throughput is
+   *  what was handed to it, and without this there was no byte figure for it to report at all. */
+  const destUpstreamBytes = new Map<string, number>();
+  const addDestUpstream = (outputId: string, events: number, bytes = 0) => {
+    if (events > 0) destUpstreamEvents.set(outputId, (destUpstreamEvents.get(outputId) ?? 0) + events);
+    if (bytes > 0) destUpstreamBytes.set(outputId, (destUpstreamBytes.get(outputId) ?? 0) + bytes);
+  };
+  /** Each Destination's own health inputs, kept so its health can be re-derived once its real IN is
+   *  known — which is only after every route table has been walked. */
+  const destHealthInputs = new Map<
+    string,
+    {
+      rawOutEvents: number;
+      droppedEvents: number;
+      outEvents: number;
+      opHealth: ReturnType<typeof opHealthOf>;
+      disabled?: boolean;
+      /** Whether Cribl reported a `total.out_events` row for this Destination at all — absent is
+       *  unmeasured, which is a different fact from a measured zero. */
+      measured: boolean;
+    }
+  >();
+
   function pipelineHealth(pid: string): { health: HealthStatus; totals: NodeVolumeTotals } {
     const totals = pipelineTotals[pid] ?? ZERO_TOTALS;
     return {
-      health: deriveHealth({ received: totals.in, sent: totals.out, dropped: totals.dropped }),
+      health: deriveHealth({ received: totals.in, sent: totals.out, dropped: totals.dropped, forwards: true, errorEvents: totals.err }),
       totals,
     };
   }
@@ -571,6 +866,7 @@ export function buildFlowGraph(bundle: RawTopologyBundle, volumes: VolumeData, s
   // --- Sources ---
   for (const input of inputs) {
     const status = inputStatusById.get(input.id);
+    const cadence = sourceCadence(input);
     const inputKey = metricsKey(input.type, input.id);
     const totals = sourceTotals[inputKey] ?? ZERO_TOTALS;
     const otherTotals = sourceTotalsOther[inputKey] ?? ZERO_TOTALS;
@@ -598,19 +894,39 @@ export function buildFlowGraph(bundle: RawTopologyBundle, volumes: VolumeData, s
       // vanishing under the "Active" status filter with no actual change in what it's doing. Same
       // "health must mean the same thing regardless of the selected unit" principle already applied
       // to Pipeline and flow-level health — Sources/Destinations just never got updated to match.
-      health: deriveHealth({ received: inEvents, sent: inEvents, dropped: 0, opHealth: opHealthOf(status) }),
+      health: deriveHealth({
+        received: inEvents,
+        sent: inEvents,
+        dropped: 0,
+        opHealth: sourceOpHealth(input, status),
+        disabled: input.disabled,
+        // A Source is wired if it sends to Routes or has at least one QuickConnect target. One that
+        // does neither is connected to nothing and can never move data, which is `inert`.
+        wired: input.sendToRoutes !== false || (input.connections?.length ?? 0) > 0,
+        cadence,
+      }),
       metrics: { inEvents, inBytes: hasRealSourceBytes ? inBytes : undefined },
-      configPath: criblConfigPath(groupId, 'source', input.id, input.type),
+      configPath: criblConfigPath(groupId, 'source', input.id, input.type, input.collectorType),
       raw: input,
       disabled: input.disabled,
       refType: input.type,
+      // Same rule as the config-only builder: run records, never cadence. See CLAUDE.md.
+      failureTier:
+        input.type === 'collection'
+          ? (() => {
+              const h = collectorHealth.get(input.id);
+              return h ? countedFailureTier(h.runsFailed, h.runCount) : 'unknown';
+            })()
+          : undefined,
+      failureSummary: input.type === 'collection' ? collectorHealth.get(input.id)?.lastFailureSummary : undefined,
+      cadence,
       pq: pqStatusOf(status),
     });
 
     const quickConnections = input.connections ?? [];
     if (quickConnections.length > 0) {
       // Same events-not-current-unit fix as the Source node's own health just above.
-      const quickConnectHealth = deriveHealth({ received: inEvents, sent: inEvents, dropped: 0 });
+      const quickConnectHealth = deriveHealth({ received: inEvents, sent: inEvents, dropped: 0, disabled: input.disabled });
       for (const conn of quickConnections) {
         const resolvedConnOutput = resolveOutputId(conn.output);
         const destNodeId = `destination:${resolvedConnOutput}`;
@@ -634,11 +950,17 @@ export function buildFlowGraph(bundle: RawTopologyBundle, volumes: VolumeData, s
         // unless the real Destination this connects to is confirmed genuinely stuck (see
         // `stuckDestinationIds`'s own doc comment above), in which case nothing is actually
         // leaving regardless of how much this Source is still handing off.
+        addDestUpstream(resolvedConnOutput, inEvents, inBytes);
         const quickConnectStuck = stuckDestinationIds.has(resolvedConnOutput);
         flowSummaries.add({
           sourceId: sourceNodeId,
           destinationId: destNodeId,
           workerGroupId: groupId,
+          // A QuickConnect leg's *wiring* is never in doubt — it is explicit config, not a filter
+          // match to infer — so the only question this tier answers is whether we have seen it
+          // carry anything. There is no `attributed` case here: the leg bypasses Routes entirely,
+          // so it never appears in the route+input breakdown the attribution window is built from.
+          evidence: inEvents > 0 || inBytes > 0 ? 'measured' : 'configured',
           inEvents,
           outEvents: quickConnectStuck ? 0 : inEvents,
           inBytes,
@@ -654,7 +976,7 @@ export function buildFlowGraph(bundle: RawTopologyBundle, volumes: VolumeData, s
     if (input.sendToRoutes === false) continue; // No Routes and no QuickConnect: nothing to wire.
 
     // Same events-not-current-unit fix as the Source node's own health above.
-    const edgeHealth = deriveHealth({ received: inEvents, sent: inEvents, dropped: 0, opHealth: opHealthOf(status) });
+    const edgeHealth = deriveHealth({ received: inEvents, sent: inEvents, dropped: 0, opHealth: sourceOpHealth(input, status), disabled: input.disabled, cadence });
     if (input.pipeline) {
       const preNodeId = ensurePipelineNode(input.pipeline, 'prePipeline');
       edges.add({ fromId: sourceNodeId, toId: preNodeId, kind: 'flow', metricValue: totals.in, health: edgeHealth });
@@ -717,7 +1039,11 @@ export function buildFlowGraph(bundle: RawTopologyBundle, volumes: VolumeData, s
     node.metrics.outEvents = vol.inEvents;
     node.metrics.inBytes = vol.inBytes;
     node.metrics.outBytes = vol.inBytes;
-    node.health = worstOf(vol.healths);
+    // Its own status, from its own volume — never its Source's. Inheriting made this Pipeline grey
+    // whenever the Source feeding it was disabled, while Signal Path, deriving from the same
+    // numbers, showed it idle: the same component, two colours, on two pages. A Pipeline is inert
+    // only when nothing is wired to it, which `markWiredNodes` decides later.
+    node.health = deriveHealth({ received: vol.inEvents, sent: vol.inEvents, dropped: 0, forwards: true });
   }
   for (const [pid, inBytes] of prePipelineByteFallback) {
     if (prePipelineFallback.has(pid)) continue; // already fully covered by the pass above.
@@ -767,6 +1093,15 @@ export function buildFlowGraph(bundle: RawTopologyBundle, volumes: VolumeData, s
     const outBytes = isStuck ? 0 : rawOutBytes;
     const destNodeId = `destination:${output.id}`;
     const isRouter = output.type === 'router';
+    const hasRealDestEvents = outputKey in (unit === 'events' ? destTotals : destTotalsOther);
+    destHealthInputs.set(destNodeId, {
+      rawOutEvents,
+      droppedEvents,
+      outEvents,
+      opHealth: opHealthOf(status),
+      disabled: output.disabled,
+      measured: hasRealDestEvents,
+    });
     nodes.set(destNodeId, {
       id: destNodeId,
       kind: isRouter ? 'outputRouter' : 'destination',
@@ -778,7 +1113,14 @@ export function buildFlowGraph(bundle: RawTopologyBundle, volumes: VolumeData, s
       // Always events, never `totals.out`/`totals.dropped` directly — same fix as Sources above,
       // for the identical reason: a Destination with real event traffic but zero reported bytes
       // would otherwise flip to `nodata` purely from switching the top unit toggle.
-      health: deriveHealth({ received: rawOutEvents + droppedEvents, sent: rawOutEvents, dropped: droppedEvents, opHealth: opHealthOf(status) }),
+      health: deriveHealth({
+        received: rawOutEvents + droppedEvents,
+        sent: rawOutEvents,
+        dropped: droppedEvents,
+        opHealth: opHealthOf(status),
+        disabled: output.disabled,
+        forwards: true,
+      }),
       metrics: {
         // The raw, *uncorrected* `total.out_*` figure — what every Pipeline/Route rule actually
         // handed to this Destination's own output stage, real Cribl-side-summed across every flow
@@ -816,35 +1158,18 @@ export function buildFlowGraph(bundle: RawTopologyBundle, volumes: VolumeData, s
           kind: 'routerRule',
           metricValue: totals.out,
           // Same events-not-current-unit fix as the Destination node's own health above.
-          health: deriveHealth({ received: rawOutEvents, sent: rawOutEvents, dropped: 0 }),
+          health: deriveHealth({ received: rawOutEvents, sent: rawOutEvents, dropped: 0, forwards: true }),
         });
       }
     }
   }
 
-  // An Output Router is a routing table, not a real endpoint — it has no traffic metrics of its
-  // own (the metrics API never reports `total.out_events` for a `type: router` output, only for
-  // the genuine destinations it forwards to). Deriving its health/volume from its own
-  // always-empty totals made it — and by extension every Route rule that dispatches to one —
-  // permanently read as "no data" regardless of how much real traffic actually flowed through.
-  // Recompute both from the real destinations its rules point at instead, now that they all exist.
-  for (const node of nodes.values()) {
-    if (node.kind !== 'outputRouter' || !node.routerRuleIds) continue;
-    const targets = node.routerRuleIds
-      .map((id) => nodes.get(`destination:${id}`))
-      .filter((n): n is GraphNode => n !== undefined);
-    if (targets.length === 0) continue;
-    node.health = worstOf(targets.map((t) => t.health));
-    node.metrics.inEvents = targets.reduce((sum, t) => sum + (t.metrics.inEvents ?? 0), 0);
-    node.metrics.inBytes = targets.reduce((sum, t) => sum + (t.metrics.inBytes ?? 0), 0);
-    node.metrics.outEvents = targets.reduce((sum, t) => sum + (t.metrics.outEvents ?? 0), 0);
-    node.metrics.outBytes = targets.reduce((sum, t) => sum + (t.metrics.outBytes ?? 0), 0);
-    node.metrics.droppedEvents = targets.reduce((sum, t) => sum + (t.metrics.droppedEvents ?? 0), 0);
-  }
-
   // Accumulates each main Pipeline's derived byte volume across every Route rule that dispatches
   // to it — see the comment where this is applied to node metrics, after the table loop below.
   const pipelineByteVolume = new Map<string, { in: number; out: number }>();
+  // Events per Pipeline from the same rule walk — used only as a fallback for a Pipeline Cribl
+  // reports no `pipe.*` events for at all (see the pass below the table loop).
+  const pipelineEventVolume = new Map<string, { in: number; out: number }>();
 
   // Every rule's own health, indexed by rule id across every table in this group (mirrors each
   // table's own local `routeRuleHealth`, just not scoped to one table) — used by the per-segment
@@ -914,42 +1239,50 @@ export function buildFlowGraph(bundle: RawTopologyBundle, volumes: VolumeData, s
       const byteTotals = routeBytesTotals[rule.id] ?? ZERO_TOTALS;
       const existingByteVolume = pipelineByteVolume.get(rule.pipeline) ?? { in: 0, out: 0 };
       pipelineByteVolume.set(rule.pipeline, { in: existingByteVolume.in + byteTotals.in, out: existingByteVolume.out + byteTotals.out });
+      // Same accumulation in events, for the unmeasured-Pipeline fallback below. A rule's own
+      // `route.in_events` is what it hands its Pipeline; its `route.out_events` is what reaches the
+      // Destination's Post-Processing Pipeline, if it runs one.
+      const ruleEventTotals = routeEventTotals[rule.id] ?? ZERO_TOTALS;
+      const existingEventVolume = pipelineEventVolume.get(rule.pipeline) ?? { in: 0, out: 0 };
+      pipelineEventVolume.set(rule.pipeline, {
+        in: existingEventVolume.in + ruleEventTotals.in,
+        out: existingEventVolume.out + ruleEventTotals.out,
+      });
+      if (targetOutput?.pipeline) {
+        const existingPost = pipelineEventVolume.get(targetOutput.pipeline) ?? { in: 0, out: 0 };
+        pipelineEventVolume.set(targetOutput.pipeline, {
+          in: existingPost.in + ruleEventTotals.out,
+          out: existingPost.out + ruleEventTotals.out,
+        });
+      }
 
       // This rule's own real, cascading-corrected feeder Sources — computed *before* this rule's
       // own health below, which now depends on it (see that doc comment). A disabled rule gets
       // none at all (its raw numbers are phantom, never real dispatch); an enabled rule gets its
       // own raw match set minus whatever an earlier enabled `final` rule already claimed.
-      const rawKeys = Object.keys(routeSourceBreakdown[rule.id] ?? {});
+      // Attribution, from the wide window — not the selected one. A Source that sent nothing in the
+      // last 15 minutes is still wired to this rule, and dropping it here used to delete its edges,
+      // its place in the FINAL cascade and its Flow Explorer row along with it.
+      const rawKeys = Object.keys(routeSourceAttribution[rule.id] ?? {});
       const effectiveKeys = rule.disabled ? new Set<string>() : new Set(rawKeys.filter((k) => !claimedSourceKeys.has(k)));
       effectiveSourceKeysByRule.set(rule.id, effectiveKeys);
       if (!rule.disabled && rule.final) for (const k of effectiveKeys) claimedSourceKeys.add(k);
 
       const observedSourceIds = [...effectiveKeys].map((key) => inputIdByMetricsKey.get(key)).filter((id): id is string => id !== undefined).map((id) => `source:${id}`);
 
-      // Per-row status: whether real, live traffic is currently attributed to *this* rule
-      // specifically — not the shared Pipeline/Destination's own aggregate health, which reflects
-      // every *other* rule using them too and reads healthy the instant any one of them has real
-      // traffic, regardless of this one. Confirmed live: a rule whose own feeding Source is
-      // disabled, sharing a Pipeline and a Destination with genuinely active rules, was rendering
-      // green purely from their traffic — none of it its own. A rule with no real attribution
-      // right now (`observedSourceIds` empty — its own Source disabled/idle, or its own matches
-      // fully claimed by an earlier `final` rule) reads `nodata` outright, full stop. A rule *with*
-      // real attribution still uses the worst of the components it dispatches through, since a
-      // confirmed-active rule can still hit a genuinely blocked Destination downstream (Cribl
-      // backpressure affects every sender to a blocked Destination, not just one rule's own path)
-      // and that must still surface.
-      const destinationNodeId = `destination:${ruleOutputId}`;
-      const componentHealths = [
-        nodes.get(pipeNodeId)?.health,
-        // A real degradation occurring specifically in the chain target (not `rule.pipeline`
-        // itself) should still surface in this rule's own status — chainEndPipeId === pipeNodeId
-        // when there's no chain, so this is a no-op duplicate in that (common) case.
-        chainEndPipeId !== pipeNodeId ? nodes.get(chainEndPipeId)?.health : undefined,
-        targetOutput?.pipeline ? nodes.get(nextHopId)?.health : undefined,
-        nodes.get(destinationNodeId)?.health,
-      ].filter((h): h is HealthStatus => h !== undefined);
-      routeRuleHealth[rule.id] =
-        rule.disabled || observedSourceIds.length === 0 ? 'nodata' : componentHealths.length ? worstOf(componentHealths) : 'nodata';
+      // A rule's status is its own: grey if it can never carry anything (disabled, or listed after
+      // an enabled `final` catch-all), green if it carried events this window, blue if it could have
+      // and didn't. It deliberately no longer takes the worst of what it dispatches to — that put
+      // one fault on screen twice, once on the rule and again on the component actually failing.
+      // "Carried" reads this rule's cascade-corrected breakdown, never raw `route.in_events`, which
+      // Cribl reports for disabled and already-claimed rules too — confirmed live, a rule whose own
+      // Source was disabled read green from traffic that was never its own.
+      const carriedEvents = [...effectiveKeys].reduce((sum, key) => sum + (routeSourceBreakdownEvents[rule.id]?.[key] ?? 0), 0);
+      routeRuleHealth[rule.id] = deriveRouteStatus({
+        disabled: Boolean(rule.disabled),
+        unreachable: sawGuaranteedCatchAllRule,
+        carriedEvents,
+      });
       ruleHealthById.set(rule.id, routeRuleHealth[rule.id]);
 
       // A rule's attribution is only genuinely *unknown* (and thus left permissive/unrestricted,
@@ -990,6 +1323,76 @@ export function buildFlowGraph(bundle: RawTopologyBundle, volumes: VolumeData, s
       routeRuleHealth,
     });
 
+    /**
+     * Pre-Processing runs at the Source, *before* Routes — so `route.in_events`, which is the only
+     * per-Source-per-Destination attribution Cribl exposes and therefore what a row is built from,
+     * can only ever report what survived that stage. Measured live: Source `apache_error` ingested
+     * 143,076 events, its Pre-Processing Pipeline dropped 60,698, and the route-level breakdown
+     * reported the surviving 82,378. Flow Explorer showed 82,378 as the row's IN while Signal Path's
+     * card showed 143,076 for the same Source in the same window.
+     *
+     * The row's own Path glyph draws `SRC-PRE-RT-PIPE-POST-DEST`, so it claims to span from the
+     * Source — but its IN was measured two hops in, which made the largest single reducer in the
+     * deployment invisible: those 60,698 events were neither counted as arriving nor as reduced.
+     * This scales each Source's route-level shares back up to what that Source actually ingested.
+     *
+     * Events use the Pre-Processing Pipeline's own real `pipe.in_events`/`pipe.out_events` ratio,
+     * which is exact and — importantly — immune to route fallthrough: events that reach Routes and
+     * match no rule are lost *after* this stage, so they never enter the ratio and are correctly
+     * left unattributed. Bytes have no equivalent, because `pipe.*_bytes` does not exist for any
+     * Pipeline role (re-confirmed live this round: the query returns no rows at all while the events
+     * control returns data), so they use the Source's own measured `total.in_bytes` against what
+     * reached Routes from it. That one is not fallthrough-proof, which is why the whole correction is
+     * gated on the Source actually having a Pre-Processing Pipeline configured — a Source without
+     * one keeps its route-level figures untouched, and its share of the unattributed gap stays
+     * honestly outside the table.
+     *
+     * Only IN moves. OUT still derives from the route-level share, because the events dropped here
+     * never reached the main Pipeline and so were never eligible to be delivered.
+     */
+    const preScaleBySourceKey = new Map<string, { events: number; bytes: number }>();
+    {
+      // The **largest single rule's** view of this Source, never the sum across rules.
+      //
+      // A rule that is not `final` does not consume what it matches, so a later rule can match the
+      // same Source again and the Destination receives the events twice. Both rules then report the
+      // same bytes, and summing them doubled this denominator — halving the factor and halving the
+      // row's byte IN. Measured live once a second route was added alongside a non-final one:
+      // apache_error ingested 1,450,421 bytes, both rules reported 840,529, and the row read
+      // 725,211 (1,450,421 / 1,681,058 = 0.86 instead of / 840,529 = 1.73) — so OUT came out at
+      // nearly double IN and Reduction rendered a meaningless "▲ -99%".
+      //
+      // `max` is also what makes this consistent with the row it feeds: `FlowSummaryBuilder` takes
+      // IN as the max across contributing flows, for the reason its own doc comment gives — a
+      // Source ingested what it ingested, however many rules carry it. Scaling against the max means
+      // the row's byte IN lands exactly on the Source's own measured ingest in every arrangement:
+      // one rule, several duplicating rules, or several splitting a Source between them.
+      const routeBytesBySourceKey = new Map<string, number>();
+      for (const rule of table.routes) {
+        if (rule.disabled) continue;
+        const effectiveKeys = effectiveSourceKeysByRule.get(rule.id);
+        for (const [key, value] of Object.entries(routeSourceBreakdownBytes[rule.id] ?? {})) {
+          if (effectiveKeys && !effectiveKeys.has(key)) continue;
+          routeBytesBySourceKey.set(key, Math.max(routeBytesBySourceKey.get(key) ?? 0, value));
+        }
+      }
+      for (const [key, sourceId] of inputIdByMetricsKey) {
+        const prePipelineId = inputsById.get(sourceId)?.pipeline;
+        if (!prePipelineId) continue;
+        const sourceNode = nodes.get(`source:${sourceId}`);
+        if (!sourceNode) continue;
+        // A Pre-Processing Pipeline Cribl reports no `pipe.*` for at all is modelled as a lossless
+        // pass-through further up, so its totals come back in === out and this is 1 — no change,
+        // which is the right answer when there is no evidence of loss.
+        const preTotals = pipelineTotals[prePipelineId];
+        const events = preTotals && preTotals.out > 0 ? preTotals.in / preTotals.out : 1;
+        const routeBytes = routeBytesBySourceKey.get(key) ?? 0;
+        const sourceBytes = sourceNode.metrics.inBytes ?? 0;
+        const bytes = routeBytes > 0 && sourceBytes > 0 ? sourceBytes / routeBytes : 1;
+        if (events !== 1 || bytes !== 1) preScaleBySourceKey.set(key, { events, bytes });
+      }
+    }
+
     for (const rule of table.routes) {
       const totals = routeTotals[rule.id] ?? ZERO_TOTALS;
       const health = routeRuleHealth[rule.id];
@@ -1029,30 +1432,47 @@ export function buildFlowGraph(bundle: RawTopologyBundle, volumes: VolumeData, s
         const postPipelineTotals = postPipelineId ? (pipelineTotals[postPipelineId] ?? ZERO_TOTALS) : undefined;
         const postPipelineEventRatio = postPipelineTotals && postPipelineTotals.in > 0 ? postPipelineTotals.out / postPipelineTotals.in : 1;
         const effectiveKeys = effectiveSourceKeysByRule.get(rule.id);
-        for (const key of new Set([...Object.keys(eventBreakdown), ...Object.keys(byteBreakdown)])) {
+        // Driven by attribution, so a pair keeps its row through a quiet window and reports an
+        // honest zero for it, rather than vanishing. `effectiveKeys` is already the wide-window set
+        // with the FINAL cascade applied; the volume lookups below simply return nothing for a key
+        // the selected window has no data for.
+        for (const key of effectiveKeys ?? new Set([...Object.keys(eventBreakdown), ...Object.keys(byteBreakdown)])) {
           const sourceId = inputIdByMetricsKey.get(key);
           if (!sourceId) continue;
           // Same FINAL-cascading correction as `observedSourceIds` above — a source already
           // claimed by an earlier enabled `final` rule never reaches this one for real, so it gets
           // no FlowSummary row here either, regardless of what the raw per-rule breakdown reports.
           if (effectiveKeys && !effectiveKeys.has(key)) continue;
-          const inEventsShare = eventBreakdown[key] ?? 0;
-          const inBytesShare = byteBreakdown[key] ?? 0;
+          // What Cribl measured entering Routes from this Source for this rule...
+          const routeEventsShare = eventBreakdown[key] ?? 0;
+          const routeBytesShare = byteBreakdown[key] ?? 0;
+          // ...and what that Source ingested to produce it, once Pre-Processing is accounted for.
+          const preScale = preScaleBySourceKey.get(key);
+          const inEventsShare = routeEventsShare * (preScale?.events ?? 1);
+          const inBytesShare = routeBytesShare * (preScale?.bytes ?? 1);
           // A genuinely stuck Destination (see `stuckDestinationIds`'s own doc comment above)
           // overrides both derived figures below — real per-worker status already confirms
           // nothing is actually leaving, a stronger signal than either estimate.
           const ruleStuck = stuckDestinationIds.has(ruleOutputId);
-          const outEventsShare = ruleStuck ? 0 : inEventsShare * mainPipelineEventRatio * chainEventRatio * postPipelineEventRatio;
+          // Derived from the *route-level* share, never the Pre-Processing-corrected IN above: what
+          // Pre-Processing dropped never reached the main Pipeline, so it was never deliverable.
+          const outEventsShare = ruleStuck ? 0 : routeEventsShare * mainPipelineEventRatio * chainEventRatio * postPipelineEventRatio;
           // `pipe.*_bytes` doesn't exist anywhere in Cribl's metrics catalog (confirmed live, see
           // `lib/topologyConfigOnlyMetrics.ts`'s own doc comment) — there's no real per-pipeline
           // byte ratio to scale by, so bytes follow that same file's own established convention
           // for exactly this gap: a Destination's own per-source OUT is its IN, copied verbatim,
           // rather than a route-level-ratio guess with no equivalent real signal behind it.
-          const outBytesShare = ruleStuck ? 0 : inBytesShare;
+          const outBytesShare = ruleStuck ? 0 : routeBytesShare;
+          if ((routeEventTotals[rule.id]?.out ?? 0) > 0) {
+            addDestUpstream(ruleOutputId, routeEventsShare * mainPipelineEventRatio * chainEventRatio * postPipelineEventRatio, routeBytesShare);
+          }
           flowSummaries.add({
             sourceId: `source:${sourceId}`,
             destinationId: `destination:${ruleOutputId}`,
             workerGroupId: groupId,
+            // The key reached this loop from the wide attribution set, so the pair is observed fact
+            // either way; what separates the tiers is whether the *selected* window saw it too.
+            evidence: routeEventsShare > 0 || routeBytesShare > 0 ? 'measured' : 'attributed',
             inEvents: inEventsShare,
             outEvents: outEventsShare,
             inBytes: inBytesShare,
@@ -1158,11 +1578,26 @@ export function buildFlowGraph(bundle: RawTopologyBundle, volumes: VolumeData, s
       // lack of one) sent it there, the same reasoning `hasPostPipeline` already applies to real
       // rules.
       const endRouteNextHopId = resolvedDefaultOutput.pipeline ? ensurePipelineNode(resolvedDefaultOutput.pipeline, 'postPipeline') : endRouteDestNodeId;
-      // The resolved Destination's own already-computed health (from its real total.out_events,
-      // regardless of what mechanism is delivering to it) — a real, if coarse, signal: nonzero
-      // traffic reaching it despite no rule explicitly claiming credit is itself evidence this
-      // implicit path is actively catching real fallthrough right now.
-      const endRouteHealth = nodes.get(endRouteDestNodeId)?.health ?? 'nodata';
+      // endRoute's own status, as one more rule — never the default Destination's colour. Grey when
+      // an earlier catch-all makes it unreachable or its Destination doesn't resolve; green when a
+      // Source that reaches this table, and that no enabled `final` rule claimed, received events —
+      // every one of those events fell through; blue otherwise. Evidence only: a Source a `final`
+      // rule matched in part may fall through in part too, but nothing says how much, so it doesn't
+      // count toward green.
+      const fallthroughEvents = inputs
+        .filter(
+          (input) =>
+            !input.disabled &&
+            input.sendToRoutes !== false &&
+            (input.connections?.length ?? 0) === 0 &&
+            !claimedSourceKeys.has(metricsKey(input.type, input.id)),
+        )
+        .reduce((sum, input) => sum + (nodes.get(`source:${input.id}`)?.metrics.inEvents ?? 0), 0);
+      const endRouteHealth = deriveRouteStatus({
+        disabled: false,
+        unreachable: sawGuaranteedCatchAllRule || !nodes.has(endRouteDestNodeId),
+        carriedEvents: fallthroughEvents,
+      });
       routeRuleHealth[END_ROUTE_ID] = endRouteHealth;
       // Cribl reports no live attribution for "events that matched no rule" (only real per-rule
       // matches), so *which specific* Sources genuinely reach the fallthrough is unknowable from
@@ -1181,8 +1616,19 @@ export function buildFlowGraph(bundle: RawTopologyBundle, volumes: VolumeData, s
       // *possible* fallthrough (staying permissive there, same philosophy as everywhere else in
       // this app) — but a Source that's provably claimed is now correctly excluded outright, not
       // just left to an accidental default.
+      // Config decides this now, not the absence of observed traffic. The observed list alone said
+      // "no `final` rule was seen claiming this Source", which in a quiet window is true of every
+      // Source — so every Source became a fallthrough candidate and Flow Explorer drew idle Sources
+      // into endRoute even where a named rule plainly carries them. `configRoutePathsForSource`
+      // answers from the rules themselves: a Source a `final` rule definitely claims can never reach
+      // here, whatever the metrics say. The observed check stays as well, for the filters config
+      // can't read — between them, a candidate has to survive both.
       const endRouteSourceIds = inputs
-        .filter((input) => input.sendToRoutes !== false && !claimedSourceKeys.has(metricsKey(input.type, input.id)))
+        .filter((input) => {
+          if (input.sendToRoutes === false || (input.connections?.length ?? 0) > 0) return false; // never feeds Routes.
+          if (claimedSourceKeys.has(metricsKey(input.type, input.id))) return false;
+          return configRoutePathsForSource(table.routes, metricsKey(input.type, input.id)).reachesEndRoute;
+        })
         .map((input) => `source:${input.id}`);
       routeRuleSourceIds[END_ROUTE_ID] = endRouteSourceIds.length === 0 ? [UNREACHABLE_SOURCE_SENTINEL] : endRouteSourceIds;
       edges.add({
@@ -1224,6 +1670,93 @@ export function buildFlowGraph(bundle: RawTopologyBundle, volumes: VolumeData, s
     }
   }
 
+  // Destination IN is what the upstream stage handed it, not a copy of its own OUT. A copied IN
+  // made `in > 0 && out == 0` impossible for a Destination — both sides fell to zero together — so
+  // one that stopped delivering read idle rather than failed. Floored at its own measured OUT
+  // (plus drops), because some of what it delivers arrives by paths no rule accounts for: endRoute
+  // fallthrough, and an Output Router's internal fan-out. It cannot have delivered more than it
+  // received, so the floor only ever raises IN, never enough to hide a real zero OUT.
+  for (const [destNodeId, h] of destHealthInputs) {
+    const node = nodes.get(destNodeId);
+    if (!node || node.kind !== 'destination') continue;
+    // Unmeasured is not empty, and it is not a failure either — the same rule Pipelines follow.
+    // Cribl reports no `total.out_events` row at all for a Destination it has nothing to say about,
+    // and deriving an inbound figure against that absent zero declared it "receiving but not
+    // sending": red here, idle on Signal Path, for the same Destination. A row that really says zero
+    // is a measurement and still reads red, which is the signal worth keeping.
+    const upstream = h.measured ? (destUpstreamEvents.get(destNodeId.slice('destination:'.length)) ?? 0) : 0;
+    node.metrics.inEvents = Math.max(upstream, h.rawOutEvents);
+    node.health = deriveHealth({
+      received: Math.max(upstream, h.rawOutEvents + h.droppedEvents),
+      // The stuck-corrected OUT, so a Destination confirmed stuck reads failed here exactly as it
+      // does on Signal Path, rather than degraded from a raw count Cribl keeps reporting.
+      sent: h.outEvents,
+      dropped: h.droppedEvents,
+      opHealth: h.opHealth,
+      disabled: h.disabled,
+      forwards: true,
+    });
+  }
+
+  // An Output Router is a routing table, not a real endpoint — it has no traffic metrics of its
+  // own (the metrics API never reports `total.out_events` for a `type: router` output, only for the
+  // genuine destinations it forwards to). Rolled up from those targets instead, once their own IN
+  // and health are final. Its IN is also what rules handed the router directly, when that is more;
+  // and it gets its own forwarding verdict too, so a router receiving events while none of its
+  // targets deliver reads failed.
+  for (const node of nodes.values()) {
+    if (node.kind !== 'outputRouter' || !node.routerRuleIds) continue;
+    const targets = node.routerRuleIds
+      .map((id) => nodes.get(`destination:${id}`))
+      .filter((n): n is GraphNode => n !== undefined);
+    if (targets.length === 0) continue;
+    /**
+     * A router is a dispatcher, not an endpoint: what passes through it is what rules handed it.
+     *
+     * Rolling its figures up from its targets' whole counters counted traffic that reaches those
+     * same Destinations by other paths. Measured on the test org: `output_router_1` forwards to
+     * `devnull`, which also receives from two ordinary Route rules, so the router reported all
+     * 126,107 of devnull's events while only 90,000 ever traversed it — and Flow Explorer's own row
+     * for the pair said 90.0K, so the two pages disagreed about the same hop.
+     *
+     * Cribl reports no `total.out_*` row for a `type: router` output at all (confirmed live — the
+     * split by `output` names the real Destinations it forwards to, never the router), so there is
+     * no direct measurement to prefer. The attributed upstream *is* the measurement here.
+     *
+     * Only ever applied when there is upstream evidence. A router no rule attributed traffic to is
+     * not thereby empty — it is unmeasured — so it keeps the target rollup rather than being
+     * zeroed, which is the same stance the rest of this file takes when evidence runs out.
+     */
+    const routerId = node.id.slice('destination:'.length);
+    const upstream = destUpstreamEvents.get(routerId) ?? 0;
+    const upstreamBytes = destUpstreamBytes.get(routerId) ?? 0;
+    const targetsOutEvents = targets.reduce((sum, t) => sum + (t.metrics.outEvents ?? 0), 0);
+    const targetsOutBytes = targets.reduce((sum, t) => sum + (t.metrics.outBytes ?? 0), 0);
+    if (upstream > 0 || upstreamBytes > 0) {
+      node.metrics.inEvents = upstream;
+      node.metrics.inBytes = upstreamBytes;
+      // Which of the router's internal rules carried what is not separately measurable, so delivery
+      // is judged at the only place it can be observed: whether the real Destinations it forwards to
+      // sent anything at all. If none of them did, nothing left the router either.
+      node.metrics.outEvents = targetsOutEvents > 0 || targetsOutBytes > 0 ? upstream : 0;
+      node.metrics.outBytes = targetsOutEvents > 0 || targetsOutBytes > 0 ? upstreamBytes : 0;
+    } else {
+      node.metrics.inEvents = targets.reduce((sum, t) => sum + (t.metrics.inEvents ?? 0), 0);
+      node.metrics.inBytes = targets.reduce((sum, t) => sum + (t.metrics.inBytes ?? 0), 0);
+      node.metrics.outEvents = targetsOutEvents;
+      node.metrics.outBytes = targetsOutBytes;
+    }
+    node.metrics.droppedEvents = targets.reduce((sum, t) => sum + (t.metrics.droppedEvents ?? 0), 0);
+    const own = deriveHealth({
+      received: node.metrics.inEvents,
+      sent: node.metrics.outEvents,
+      dropped: 0,
+      disabled: node.disabled,
+      forwards: true,
+    });
+    node.health = worstOf([own, ...targets.map((t) => t.health)]);
+  }
+
   // Cribl has no `pipe.*_bytes` counter (confirmed live against the metrics catalog — pipe.* is
   // events-only at every level), but Route -> Pipeline is a deterministic 1:1 structural link, so
   // summing each contributing rule's real `route.in_bytes`/`route.out_bytes` (grouped by target
@@ -1239,6 +1772,22 @@ export function buildFlowGraph(bundle: RawTopologyBundle, volumes: VolumeData, s
       node.metrics.inBytes = vol.in;
       node.metrics.outBytes = vol.out;
     }
+  }
+
+  // A Pipeline Cribl reports no `pipe.*` events for at all is unmeasured, not empty. Judging it from
+  // that missing counter made a Pipeline carrying real traffic read as having none, while Signal
+  // Path — which propagates upstream volume through the same stage — showed it carrying that
+  // traffic: the same Pipeline, two colours, on two pages. Treated instead as a pass-through of what
+  // its rules handed it, which is exactly the convention this file already applies to a
+  // Pre-Processing Pipeline and to a QuickConnect leg. A Pipeline Cribl *does* measure is untouched,
+  // so a genuine `in > 0, out == 0` still reads red.
+  for (const [pid, vol] of pipelineEventVolume) {
+    if (pid in pipelineTotals) continue;
+    const node = nodes.get(`pipeline:${pid}`) ?? nodes.get(`postPipeline:${pid}`);
+    if (!node) continue;
+    node.metrics.inEvents = vol.in;
+    node.metrics.outEvents = vol.in;
+    node.health = deriveHealth({ received: vol.in, sent: vol.in, dropped: 0, forwards: true });
   }
 
   // Per-segment edge coloring: a link's color must say "is this specific hop healthy," not
@@ -1278,7 +1827,7 @@ export function buildFlowGraph(bundle: RawTopologyBundle, volumes: VolumeData, s
 
     if (edge.routeIds && edge.routeIds.length > 0) {
       const allHealths = edge.routeIds.map((id) => ruleHealthById.get(id)).filter((h): h is HealthStatus => h !== undefined);
-      const observedHealths = allHealths.filter((h) => h !== 'nodata');
+      const observedHealths = allHealths.filter((h) => h !== 'inert');
       const ruleHealth =
         observedHealths.length > 0 ? worstOf(observedHealths) : allHealths.length > 0 ? worstOf(allHealths) : worstOf([fromNode.health, toNode.health]);
       return { ...edge, health: worstOf([ruleHealth, toNode.health]) };
@@ -1289,11 +1838,31 @@ export function buildFlowGraph(bundle: RawTopologyBundle, volumes: VolumeData, s
     return { ...edge, health: worstOf([fromNode.health, toNode.health]) };
   });
 
+  const allNodes = [...nodes.values()];
+  // Same shared post-pass the config-only builder uses, so the two can't disagree about what counts
+  // as wired. Note the per-Source `wired` passed to `deriveHealth` above is the config-level answer
+  // (does it send anywhere at all); this is the graph-level one (did anything actually connect),
+  // and the stricter of the two is what a reader sees.
+  markWiredNodes(allNodes, builtEdges);
+
+  // Each Destination's own measured OUT, in both units — the figure Cribl's monitoring reports and
+  // Signal Path's card shows. A Destination with no metrics row at all is deliberately absent, so
+  // its rows keep their derived values rather than being scaled against a zero that only means
+  // "not measured". See `FlowSummaryBuilder.build`.
+  const measuredDestOut = new Map<string, { events: number; bytes: number }>();
+  for (const output of outputs) {
+    const outputKey = metricsKey(output.type, output.id);
+    const eventRow = (unit === 'events' ? destTotals : destTotalsOther)[outputKey];
+    const byteRow = (unit === 'bytes' ? destTotals : destTotalsOther)[outputKey];
+    if (!eventRow && !byteRow) continue;
+    measuredDestOut.set(`destination:${output.id}`, { events: eventRow?.out ?? 0, bytes: byteRow?.out ?? 0 });
+  }
+
   return {
     workerGroupId: groupId,
-    nodes: [...nodes.values()],
+    nodes: allNodes,
     edges: builtEdges,
-    flowSummaries: flowSummaries.build(nodes, unit),
+    flowSummaries: flowSummaries.build(nodes, unit, measuredDestOut),
     generatedAt: Date.now(),
   };
 }

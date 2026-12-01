@@ -6,7 +6,7 @@ import { TIME_RANGE_OPTIONS } from '../../lib/types';
 import type { WorkerFleetRow } from '../../lib/workerHealth';
 import type { LicenseInfo } from '../../api/licenses';
 import { formatMetric } from '../../lib/format';
-import { sumUniqueSourceIn } from '../../lib/topology';
+import { totalsFromFlowRows } from '../../lib/volumeTotals';
 import { matchesStatusFilter } from '../../lib/health';
 import { criblWorkerGroupsListPath, criblWorkersListPath } from '../../lib/criblLinks';
 import { ReductionValue } from '../ReductionValue';
@@ -153,22 +153,18 @@ export function KpiRow({
   licenseDaysOverQuota,
   licenseLoading,
 }: KpiRowProps) {
-  const healthyCount = rows.filter((w) => healthByWorkerId.get(w.id) === 'good' || healthByWorkerId.get(w.id) === 'nodata').length;
+  const healthyCount = rows.filter((w) => healthByWorkerId.get(w.id) === 'good' || healthByWorkerId.get(w.id) === 'inert').length;
   const attentionCount = rows.length - healthyCount;
 
+  // The same aggregation Flow Explorer's chicklets use — one helper, so this card and that table
+  // cannot report different totals for the same deployment. `flowCount` here stays the number of
+  // Source→Destination pairs ("Active Flows" has always counted pairs, and the KPI's own drill-down
+  // opens that list), which is why it is read from `rows.length` rather than the helper's own
+  // rule-level count.
   const { flowCount, inSum, outSum } = useMemo(() => {
     if (!flowGraph) return { flowCount: 0, inSum: 0, outSum: 0 };
-    // IN is summed once per distinct Source (`sumUniqueSourceIn`), not once per `FlowSummary`
-    // row — a Source fanning out to more than one Destination is several rows, and naively
-    // summing `inEvents`/`inBytes` across them double-counts the same physical ingest. OUT has
-    // no equivalent concern: each row's own `outEvents`/`outBytes` is a distinct, real delivery.
-    const nodesById = new Map(flowGraph.nodes.map((n) => [n.id, n]));
-    const inSum = sumUniqueSourceIn(flowGraph.flowSummaries, nodesById, unit);
-    let outSum = 0;
-    for (const s of flowGraph.flowSummaries) {
-      outSum += unit === 'bytes' ? s.outBytes : s.outEvents;
-    }
-    return { flowCount: flowGraph.flowSummaries.length, inSum, outSum };
+    const totals = totalsFromFlowRows(flowGraph.flowSummaries, unit);
+    return { flowCount: flowGraph.flowSummaries.length, inSum: totals.inValue, outSum: totals.outValue };
   }, [flowGraph, unit]);
 
   // Every real, configured Source/Destination node in scope — not volume-gated, the same "every

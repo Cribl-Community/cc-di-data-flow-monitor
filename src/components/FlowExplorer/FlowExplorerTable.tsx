@@ -1,17 +1,31 @@
-import { Fragment, useMemo, useState } from 'react';
+import { Fragment, useEffect, useMemo, useState } from 'react';
 import { Text } from '@capra/core';
 import { Search, ChevronDown, ChevronRight, CloseOutlined } from '@capra/icons';
-import type { FlowGraph, FlowSummary, GraphNode, GroupProductFilter, HealthStatus, StatusFilter, TimeRangeOption, VolumeUnit } from '../../lib/types';
+import type {
+  FlowGraph,
+  FlowSummary,
+  GraphNode,
+  GroupProductFilter,
+  HealthStatus,
+  StatusFilter,
+  TimeRangeOption,
+  VolumeUnit,
+} from '../../lib/types';
 import { HEALTH_APPEARANCE, HEALTH_LABEL, HEALTH_RANK, matchesStatusFilter } from '../../lib/health';
 import { formatMetric } from '../../lib/format';
 import { useFlowSummaryTrends } from '../../hooks/useFlowSummaryTrends';
 import { useDestinationWorkerAlerts, workerAlertSeverity, withWorkerAlert } from '../../hooks/useDestinationWorkerAlerts';
 import { useSourceWorkerAlerts } from '../../hooks/useSourceWorkerAlerts';
 import { applyBlockedTrendCorrection } from '../../lib/blockedOutput';
-import { sumUniqueSourceIn, END_ROUTE_ID } from '../../lib/topology';
+import { END_ROUTE_ID } from '../../lib/topology';
+import { totalsFromFlowRows, type VolumeTotals } from '../../lib/volumeTotals';
+import { configRoutePathsForSource, type ConfigRule } from '../../lib/routeConfigMatch';
 import type { WorkerStatusRow } from '../../api/workers';
 import { ExpandedPath } from './ExpandedPath';
-import { PathGlyph } from './PathGlyph';
+import { applyWorkerAlert, describeFlowStatus, firstWorkerError, type FlowStatusSummary } from './flowExplanation';
+import { resolveFlowSteps } from './resolveFlowSteps';
+import { PathGlyph, PathGlyphHeader } from './PathGlyph';
+import { nodeMatchesSourceCategory, type SourceCategoryFilter } from '../../lib/sourceCategory';
 import { Sparkline } from './Sparkline';
 import { ReductionValue } from '../ReductionValue';
 import { computeReduction } from '../../lib/reduction';
@@ -21,6 +35,8 @@ interface FlowExplorerTableProps {
   graph: FlowGraph;
   unit: VolumeUnit;
   statusFilter: StatusFilter;
+  /** The top bar's Source-type switcher — narrows rows to flows fed by that kind of Source. */
+  sourceCategory: SourceCategoryFilter;
   timeRangeId: TimeRangeOption['id'];
   /** A one-shot pivot from the Overview page's Volume Matrix cell click — see `FlowExplorerPage`'s
    *  own ref-capture-and-clear effect. Seeds the local `search` state exactly once, at mount, via
@@ -45,6 +61,11 @@ interface FlowExplorerTableProps {
   topSourcesEnabled?: boolean;
   /** How many Sources the filter above narrows down to when on — `state.topSourcesCount`. */
   topSourcesCount?: number;
+  /** Reports the aggregate the table is currently showing, so the page can draw it in the top
+   *  control row (`PageHeader`'s `summary` slot) instead of in a band of its own here. The figures
+   *  still have to be computed here: they track `rows`, which is the *filtered, searched and sorted*
+   *  row set this component owns — the page only has the unfiltered graph. */
+  onTotalsChange?: (totals: VolumeTotals) => void;
 }
 
 type SortKey = 'flow' | 'in' | 'out' | 'reduction';
@@ -78,36 +99,96 @@ function valueFor(summary: FlowSummary, unit: VolumeUnit, key: 'in' | 'out'): nu
  * optional Post-Processing Pipeline), just without a real per-source volume split — Cribl reports
  * no live attribution for unmatched events at all, the same reason `topology.ts` itself never
  * fabricates one either. */
-function buildNoDataRow(source: GraphNode, routesNode: GraphNode | undefined): FlowSummary {
-  const rawInput = source.raw as { pipeline?: string } | undefined;
-  const reachesEndRoute = routesNode?.endRoute && routesNode.routeRuleSourceIds?.[END_ROUTE_ID]?.includes(source.id);
+/** Where one Route rule dispatches, read from the edges the graph builder already tagged with that
+ *  rule's id — the Destination it ends at, the Pipeline(s) on the way, and a Post-Processing
+ *  Pipeline if the Destination runs one. Used to give a Source with no observed traffic the chain
+ *  its config declares, rather than the fallthrough. */
+function ruleTargetOf(graph: FlowGraph, ruleId: string) {
+  const nodesById = new Map(graph.nodes.map((n) => [n.id, n]));
+  let destinationId: string | undefined;
+  let destinationLabel: string | undefined;
+  let postPipelineId: string | undefined;
+  const pipelineIds: string[] = [];
+  for (const edge of graph.edges) {
+    if (!edge.routeIds?.includes(ruleId)) continue;
+    for (const id of [edge.fromId, edge.toId]) {
+      const node = nodesById.get(id);
+      if (!node) continue;
+      if (node.kind === 'destination' || node.kind === 'outputRouter') {
+        destinationId = node.id;
+        destinationLabel = node.label;
+      } else if (node.kind === 'pipeline') {
+        if (!pipelineIds.includes(node.label)) pipelineIds.push(node.label);
+      } else if (node.kind === 'postPipeline') {
+        postPipelineId = node.label;
+      }
+    }
+  }
+  return { destinationId, destinationLabel, pipelineIds, postPipelineId };
+}
+
+function buildNoDataRow(source: GraphNode, routesNode: GraphNode | undefined, graph: FlowGraph): FlowSummary {
+  const rawInput = source.raw as { pipeline?: string; type?: string; id?: string; sendToRoutes?: boolean } | undefined;
+  // What config says carries this Source, for the window where nothing was observed. Without this
+  // the row fell back on endRoute for *every* quiet Source — including one a named rule plainly
+  // carries — because "no rule was observed claiming it" is true of everything in a quiet window.
+  const rules = (routesNode?.raw as { routes: ConfigRule[] } | undefined)?.routes ?? [];
+  const inputKey = rawInput?.type && rawInput?.id ? `${rawInput.type}:${rawInput.id}` : undefined;
+  const config = inputKey && rawInput?.sendToRoutes !== false ? configRoutePathsForSource(rules, inputKey) : undefined;
+  // The first rule that could carry it is the one that would, in evaluation order. A row names one
+  // Destination, so where several rules could match, the first is the honest primary.
+  const configRuleId = config?.ruleIds[0];
+  const target = configRuleId ? ruleTargetOf(graph, configRuleId) : undefined;
+  const viaRule = target?.destinationId !== undefined;
+  const reachesEndRoute =
+    !viaRule &&
+    Boolean(routesNode?.endRoute) &&
+    (config ? config.reachesEndRoute : true) &&
+    Boolean(routesNode!.routeRuleSourceIds?.[END_ROUTE_ID]?.includes(source.id));
   return {
     id: `nodata:${source.id}`,
+    // Nothing was observed for this Source at either horizon — not in the selected window and not
+    // in the attribution window — so everything below it is read from configuration: which rule
+    // would claim it, and where that rule points. See `EvidenceTier`.
+    evidence: 'configured',
     sourceId: source.id,
     sourceLabel: source.label,
-    destinationId: reachesEndRoute ? routesNode!.endRoute!.destinationId : '',
-    destinationLabel: reachesEndRoute ? routesNode!.endRoute!.destinationLabel : 'No destination observed',
+    destinationId: viaRule ? target!.destinationId! : reachesEndRoute ? routesNode!.endRoute!.destinationId : '',
+    destinationLabel: viaRule
+      ? target!.destinationLabel!
+      : reachesEndRoute
+        ? routesNode!.endRoute!.destinationLabel
+        : 'No destination observed',
     workerGroupId: source.workerGroupId,
-    // Always 'nodata', even when `reachesEndRoute` resolves a real destination to *show* — that
-    // resolved destination's own health is an aggregate across *every* Source that could
-    // plausibly reach it via the fallthrough (endRoute has no live per-source attribution at
-    // all), not a real, confirmed signal about *this* specific Source, which by construction
-    // (this function only runs for a Source absent from `graph.flowSummaries` entirely) has never
-    // been observed sending anything in the selected window. Borrowing the aggregate's own health
-    // here was a real bug: a genuinely idle Source could read as "Healthy" purely because some
-    // *other* Source's real fallthrough traffic happened to keep the shared catch-all destination
-    // busy, which incorrectly passed the "Active" (not-nodata) status filter.
-    health: 'nodata',
+    // Never the resolved destination's own health, even when `reachesEndRoute` resolves a real one
+    // to *show* — that aggregate spans *every* Source that could plausibly reach it via the
+    // fallthrough (endRoute has no live per-source attribution at all), so it says nothing about
+    // *this* Source, which by construction has never been observed sending anything in the window.
+    // Borrowing it was a real bug: a genuinely idle Source read as "Healthy" purely because some
+    // *other* Source's fallthrough traffic kept the shared catch-all destination busy.
+    //
+    // This Source's own cadence is a different matter entirely, and is the signal that reasoning
+    // was missing. It's specific to this Source rather than borrowed from a shared node, so it can
+    // say why the silence is expected (`idle`) or alarming (`degraded`) without any of the above
+    // risk. Without it, Flow Explorer hid every scheduled Source under the default "Active" filter
+    // while Signal Path showed the very same Source as blue.
+    // The Source's own status, unchanged. This row *is* that Source — there is no flow to judge
+    // separately, since by construction this function only runs for a Source absent from
+    // `graph.flowSummaries` entirely. Deliberately not re-derived from cadence: under the component
+    // status model cadence never decides a colour (a Source that stopped being run attempted
+    // nothing, so it failed nothing), and re-deriving here would let this row disagree with the
+    // very same Source's card on Signal Path.
+    health: source.health,
     disabled: source.disabled,
     inEvents: 0,
     outEvents: 0,
     inBytes: 0,
     outBytes: 0,
     ratio: 0,
-    routeIds: reachesEndRoute ? [END_ROUTE_ID] : [],
-    pipelineIds: [],
+    routeIds: viaRule ? [configRuleId!] : reachesEndRoute ? [END_ROUTE_ID] : [],
+    pipelineIds: viaRule ? target!.pipelineIds : [],
     prePipelineId: rawInput?.pipeline,
-    postPipelineId: reachesEndRoute ? routesNode!.endRoute!.postPipelineId : undefined,
+    postPipelineId: viaRule ? target!.postPipelineId : reachesEndRoute ? routesNode!.endRoute!.postPipelineId : undefined,
     flows: [],
   };
 }
@@ -124,12 +205,14 @@ export function FlowExplorerTable({
   graph,
   unit,
   statusFilter,
+  sourceCategory,
   timeRangeId,
   initialSearchFilter,
   onFilterChange,
   groupProductById,
   topSourcesEnabled = false,
   topSourcesCount = 10,
+  onTotalsChange,
 }: FlowExplorerTableProps) {
   const [search, setSearch] = useState(() => (initialSearchFilter ? `${initialSearchFilter.sourceLabel} ${initialSearchFilter.destinationLabel}` : ''));
   const setSearchAndRefresh = (value: string) => {
@@ -167,17 +250,20 @@ export function FlowExplorerTable({
     const observedSourceIds = new Set(graph.flowSummaries.map((s) => s.sourceId));
     const noDataRows = graph.nodes
       .filter((n) => n.kind === 'source' && !observedSourceIds.has(n.id))
-      .map((n) => buildNoDataRow(n, routesNodesByGroupId.get(n.workerGroupId)));
+      .map((n) => buildNoDataRow(n, routesNodesByGroupId.get(n.workerGroupId), graph));
     return noDataRows.length > 0 ? [...graph.flowSummaries, ...noDataRows] : graph.flowSummaries;
-  }, [graph.flowSummaries, graph.nodes, routesNodesByGroupId]);
+  }, [graph, routesNodesByGroupId]);
 
   // The row's true effective status, folding in the real per-worker blocked signal — Destination
   // *and* Source, either of which can independently escalate it — on top of its own volume-based
   // health. `withWorkerAlert` uses `worseOf` internally, so applying it twice (once per side) never
   // lets a Source-side `partial` pull a Destination-side `all` back down, or vice versa — the worse
-  // of the two always wins. `withWorkerAlert` never produces `degraded` for any *other* reason on a
-  // `FlowSummary` (`flowHealthFromVolume` itself never returns it), so a `degraded` result here
-  // always specifically means "some, but not all, workers are blocked on one side." Precomputed
+  // of the two always wins. A `degraded` result here now has *two* possible meanings, where it
+  // previously had one: "some, but not all, workers are blocked on one side" (from
+  // `withWorkerAlert`), or "this flow's Source has missed its own schedule" (from
+  // `flowHealthWithCadence`/`buildNoDataRow`). Both are real problems worth surfacing under
+  // "Unhealthy", and the row's own detail distinguishes them, but the previously-documented
+  // one-cause invariant no longer holds. Precomputed
   // once per `allSummaries`/worker-status change rather than inline in the filter/sort/render
   // below, so all three agree on the same value instead of three separate derivations.
   const displayHealthById = useMemo(() => {
@@ -222,6 +308,24 @@ export function FlowExplorerTable({
   // and requiring each one to match *somewhere* in the row's own combined text (order- and
   // adjacency-independent) fixes this for the seeded-filter case and matches the same convention
   // already established for Signal Path's own per-lane search.
+  // Every Route rule's own configured name, by rule id, across every Routes table in scope.
+  //
+  // The Rules column shows a count, and names the rules behind it in that cell's tooltip. A row that
+  // was never observed carrying anything has no `flows` entry to read a label from — it is
+  // synthesized from config (`buildNoDataRow`), which knows *which* rule would carry it (`routeIds`)
+  // but nothing about what it carried. Without this map such a row could name no rule at all, which
+  // is why one routed by the catch-all had nothing to say rather than saying "default". Config knows
+  // the name; only live attribution was missing, and a name is not attribution.
+  const ruleNameById = useMemo(() => {
+    const names = new Map<string, string>();
+    for (const node of graph.nodes) {
+      if (node.kind !== 'routes') continue;
+      const table = node.raw as { routes?: { id: string; name?: string }[] } | undefined;
+      for (const rule of table?.routes ?? []) names.set(rule.id, rule.name ?? rule.id);
+    }
+    return names;
+  }, [graph.nodes]);
+
   const queryTokens = useMemo(() => search.trim().toLowerCase().split(/\s+/).filter(Boolean), [search]);
   const rows = useMemo(() => {
     const filtered = allSummaries.filter((s) => {
@@ -233,6 +337,10 @@ export function FlowExplorerTable({
       // two are mutually exclusive, not combinable, so the ordinary status filter never also
       // narrows the set this filter already picked.
       if (!topSourceIds && !matchesStatusFilter(displayHealth, statusFilter, s.disabled)) return false;
+      // Source-type switcher. Unlike the status filter above it is NOT skipped while "Top N Active"
+      // is on: the two narrow on independent axes, so "the busiest Collectors" is a coherent
+      // combination rather than a conflict.
+      if (!nodeMatchesSourceCategory(nodesById.get(s.sourceId) ?? {}, sourceCategory)) return false;
       if (queryTokens.length === 0) return true;
       const haystack = `${s.sourceLabel} ${s.destinationLabel}`.toLowerCase();
       return queryTokens.every((t) => haystack.includes(t));
@@ -265,29 +373,82 @@ export function FlowExplorerTable({
         }
       }
     });
-  }, [allSummaries, displayHealthById, statusFilter, queryTokens, sortKey, sortDir, unit, topSourceIds]);
+  }, [allSummaries, displayHealthById, statusFilter, sourceCategory, nodesById, queryTokens, sortKey, sortDir, unit, topSourceIds]);
 
   // Aggregated across exactly what's currently visible in `rows` — so it tracks the search/status/
-  // Top-10 filters live, rather than always summarizing the whole unfiltered graph. `flowCount`
-  // sums each row's own `flows.length` (the same number the Flows column shows per row) rather
-  // than `rows.length` (the number of Source->Destination *pairs* shown) — those are genuinely
-  // different numbers whenever any row has more than one contributing rule, and showing `rows
-  // .length` under a "Flows" label directly contradicted what a user would get by manually adding
-  // up the table's own Flows column beneath it.
-  const totals = useMemo(() => {
-    // IN is summed once per distinct Source (`sumUniqueSourceIn`), not once per visible row — a
-    // Source fanning out to more than one Destination shows as several rows, and naively summing
-    // `inEvents`/`inBytes` across them double-counts the same physical ingest. OUT has no
-    // equivalent concern: each row's own `outEvents`/`outBytes` is a distinct, real delivery.
-    const inSum = sumUniqueSourceIn(rows, nodesById, unit);
-    let flowCount = 0;
-    let outSum = 0;
-    for (const r of rows) {
-      flowCount += r.flows.length;
-      outSum += valueFor(r, unit, 'out');
+  // Top-10 filters live, rather than always summarizing the whole unfiltered graph.
+  //
+  // `flowCount` counts the rows on screen. It used to sum each row's own `flows.length` so that the
+  // headline matched the per-row rule counts in the column beneath it — but a row with no observed
+  // traffic contributes no rules, so the headline read "Flows 6" above a table of 25 rows, and
+  // "Flows 0" above 2 under the Unhealthy filter. A headline that contradicts the rows under it is
+  // the worse of the two problems, and the rule-level figure was never lost: the column still shows
+  // it per row, now under its own name ("Rules") so the two can't be mistaken for each other. This
+  // also makes the number agree with Overview's "Active Flows" KPI, which has always counted pairs.
+  // One shared aggregation for the whole app — see `totalsFromFlowRows`, which also documents why
+  // IN moved off node-level ingest: these numbers sit directly above the columns they summarize, and
+  // used to disagree with them by however much volume no row accounted for.
+  const totals = useMemo(() => totalsFromFlowRows(rows, unit), [rows, unit]);
+
+  // Reported up rather than drawn here — see `onTotalsChange`. In an effect, not during render,
+  // because it sets state on the parent.
+  useEffect(() => {
+    onTotalsChange?.(totals);
+  }, [totals, onTotalsChange]);
+
+  // The Status and Details columns, resolved once per row set rather than once per row per render.
+  //
+  // Each entry costs a `resolveFlowSteps` walk, two worker-alert passes over the resulting steps and
+  // an `explainHealth` call — cheap for one row, but it sat inside the render map, so every hover,
+  // sort, search keystroke and refresh recomputed it for every visible row. On the test org's 25
+  // rows that is invisible; on an org with hundreds of flows it is work repeated for no reason on
+  // every interaction. Keyed on exactly what the answer depends on.
+  const flowStatusById = useMemo(() => {
+    const map = new Map<string, FlowStatusSummary>();
+    for (const summary of rows) {
+      const destWorkerRows = workerStatusByDestination.get(summary.destinationId);
+      const srcWorkerRows = workerStatusBySource.get(summary.sourceId);
+      // A real error from either end, attributed to the component that reported it. The Destination
+      // is checked first: it is the end that fails this way most often, and when both ends report
+      // something the downstream failure is the one an operator acts on first.
+      const destError = firstWorkerError(destWorkerRows);
+      const srcError = destError ? undefined : firstWorkerError(srcWorkerRows);
+      const realError = destError
+        ? { label: summary.destinationLabel, ...destError }
+        : srcError
+          ? { label: summary.sourceLabel, ...srcError }
+          : undefined;
+      const steps = applyWorkerAlert(
+        applyWorkerAlert(
+          resolveFlowSteps(summary, nodesById, routesNodesByGroupId.get(summary.workerGroupId)),
+          'destination',
+          workerAlertSeverity(destWorkerRows),
+        ),
+        'source',
+        workerAlertSeverity(srcWorkerRows),
+      );
+      map.set(
+        summary.id,
+        describeFlowStatus(
+          displayHealthById.get(summary.id) ?? summary.health,
+          steps,
+          nodesById,
+          groupProductById?.get(summary.workerGroupId),
+          realError,
+          summary.evidence,
+        ),
+      );
     }
-    return { flowCount, inSum, outSum };
-  }, [rows, nodesById, unit]);
+    return map;
+  }, [
+    rows,
+    nodesById,
+    routesNodesByGroupId,
+    displayHealthById,
+    workerStatusByDestination,
+    workerStatusBySource,
+    groupProductById,
+  ]);
 
   const toggleSort = (key: SortKey) => {
     if (key === sortKey) {
@@ -329,42 +490,6 @@ export function FlowExplorerTable({
         <button type="button" className="flow-explorer-expand-all-btn" onClick={toggleExpandAll} disabled={rows.length === 0}>
           {allExpanded ? 'Collapse all' : 'Expand all'}
         </button>
-
-        {/* Aggregated across exactly what `rows` currently shows — tracks the search/status
-            filters live. Pushed to the far right of the same toolbar row as Expand All
-            (`margin-left: auto` on this group) rather than a separate bar underneath. */}
-        <div className="flow-explorer-chicklets">
-          <div className="flow-explorer-chicklet">
-            <Text as="span" variant="body-xs-semibold" color="subtle" FORCE__className="flow-explorer-chicklet-label">
-              Flows
-            </Text>
-            <Text as="span" variant="metric-sm" FORCE__className="flow-explorer-mono">
-              {totals.flowCount}
-            </Text>
-          </div>
-          <div className="flow-explorer-chicklet">
-            <Text as="span" variant="body-xs-semibold" color="subtle" FORCE__className="flow-explorer-chicklet-label">
-              Total in
-            </Text>
-            <Text as="span" variant="metric-sm" FORCE__className="flow-explorer-mono">
-              {formatMetric(totals.inSum, unit)}
-            </Text>
-          </div>
-          <div className="flow-explorer-chicklet">
-            <Text as="span" variant="body-xs-semibold" color="subtle" FORCE__className="flow-explorer-chicklet-label">
-              Total out
-            </Text>
-            <Text as="span" variant="metric-sm" FORCE__className="flow-explorer-mono">
-              {formatMetric(totals.outSum, unit)}
-            </Text>
-          </div>
-          <div className="flow-explorer-chicklet">
-            <Text as="span" variant="body-xs-semibold" color="subtle" FORCE__className="flow-explorer-chicklet-label">
-              Reduction
-            </Text>
-            <ReductionValue inValue={totals.inSum} outValue={totals.outSum} size="lg" />
-          </div>
-        </div>
       </div>
 
       <div className="flow-explorer-scroll">
@@ -377,10 +502,22 @@ export function FlowExplorerTable({
                   Flow <span className="flow-explorer-sort-indicator">{sortIndicator('flow')}</span>
                 </button>
               </th>
-              <th className="flow-explorer-col-count" title="Number of Route rules / connections contributing to this Source → Destination pair">
-                Flows
+              {/* A count, with the rules themselves named in each cell's own tooltip — see
+                  `ruleLabels` below. The count is what a reader scans this column for; which rule is
+                  a question about one row, and the expanded chain answers it in full, each rule with
+                  its own figures. */}
+              <th
+                className="flow-explorer-col-count"
+                title={'Number of Route rules / connections contributing to this Source → Destination pair'}
+              >
+                Rules
               </th>
-              <th className="flow-explorer-col-path">Path</th>
+              {/* The column label *is* the legend: each initial sits at the same x as the dot it
+                  names, so a reader can see which stage a dot represents and, just as usefully, which
+                  stage a row is missing when a dot isn't there. */}
+              <th className="flow-explorer-col-path">
+                <PathGlyphHeader />
+              </th>
               <th className="flow-explorer-col-trend">Trend</th>
               <th className="flow-explorer-col-num">
                 <button type="button" className="flow-explorer-sort-btn" onClick={() => toggleSort('in')}>
@@ -397,6 +534,8 @@ export function FlowExplorerTable({
                   Reduction <span className="flow-explorer-sort-indicator">{sortIndicator('reduction')}</span>
                 </button>
               </th>
+              <th className="flow-explorer-col-flowstatus">Status</th>
+              <th className="flow-explorer-col-details">Details</th>
               <th className="flow-explorer-col-expand" aria-hidden="true" />
             </tr>
           </thead>
@@ -417,6 +556,23 @@ export function FlowExplorerTable({
               // it would fall through to the same "direct (QuickConnect)" mislabel even though it's
               // a real Routes-based flow, not a QuickConnect one at all.
               const isEndRouteRow = summary.routeIds[0] === END_ROUTE_ID;
+              // The Flow cell's second line.
+              const flowSubText = isNoDataRow
+                ? 'No destination reached — no traffic in this time range'
+                : pipelineNames
+                  ? `via ${pipelineNames}`
+                  : isEndRouteRow
+                    ? 'via endRoute (unrouted events)'
+                    : 'direct (QuickConnect)';
+              // The rules behind the Rules count, for that cell's tooltip. `IndividualFlow.label` is the
+              // rule's own configured name (or "QuickConnect"), never a bare rule id — see its own doc
+              // comment. A row with no observed flow has no label to read, so it falls back to naming
+              // the rule its config says would carry it; endRoute is named as itself, since no rule
+              // claims that traffic.
+              const ruleLabels =
+                summary.flows.length > 0
+                  ? summary.flows.map((f) => f.label)
+                  : summary.routeIds.map((id) => (id === END_ROUTE_ID ? 'endRoute' : (ruleNameById.get(id) ?? id)));
               const destWorkerRows: WorkerStatusRow[] | undefined = workerStatusByDestination.get(summary.destinationId);
               const srcWorkerRows: WorkerStatusRow[] | undefined = workerStatusBySource.get(summary.sourceId);
               // The queried trend is inbound-to-the-rule/received volume (Cribl has no per-source
@@ -427,9 +583,17 @@ export function FlowExplorerTable({
               const correctedTrend = rawTrend ? applyBlockedTrendCorrection(rawTrend, destWorkerRows) : rawTrend;
               const displayHealth = displayHealthById.get(summary.id) ?? summary.health;
               const routesNode = routesNodesByGroupId.get(summary.workerGroupId);
+              // The Status and Details columns for this row. The steps behind them are escalated by the
+              // same real per-worker signal the row's own dot already reflects, so the column, the dot
+              // and the chain all read one set of facts.
+              const flowStatus = flowStatusById.get(summary.id);
               return (
                 <Fragment key={summary.id}>
-                  <tr className="flow-explorer-row" onClick={() => toggleExpanded(summary.id)} aria-expanded={isExpanded}>
+                  <tr
+                    className="flow-explorer-row"
+                    onClick={() => toggleExpanded(summary.id)}
+                    aria-expanded={isExpanded}
+                  >
                     <td className="flow-explorer-col-status">
                       <span className="flow-explorer-status-pill" title={HEALTH_LABEL[displayHealth]}>
                         <span
@@ -445,20 +609,21 @@ export function FlowExplorerTable({
                           names, and here Y was a synthesized sentence ("No destination observed")
                           standing in that slot, restating the subtitle right below it. See the
                           interface review. */}
-                      <Text as="span" variant="body-sm-semibold" FORCE__className="flow-explorer-flow-name">
-                        {isNoDataRow ? summary.sourceLabel : `${summary.sourceLabel} → ${summary.destinationLabel}`}
-                      </Text>
-                      <Text as="span" variant="body-xs-normal" color="subtle" FORCE__className="flow-explorer-flow-sub">
-                        {isNoDataRow
-                          ? 'No destination reached — no traffic in this time range'
-                          : pipelineNames
-                            ? `via ${pipelineNames}`
-                            : isEndRouteRow
-                              ? 'via endRoute (unrouted events)'
-                              : 'direct (QuickConnect)'}
-                      </Text>
+                      {/* The flex layout lives on this inner div, never on the `<td>`. A table cell
+                          with `display: flex` stops being a table cell: it no longer stretches to its
+                          own column's width (measured 260px inside a 303px column), and the leftover
+                          strip has no cell box to paint the row's bottom border — which reads as the
+                          row line breaking between Flow and the column after it. */}
+                      <div className="flow-explorer-flow-cell">
+                        <Text as="span" variant="body-sm-semibold" FORCE__className="flow-explorer-flow-name">
+                          {isNoDataRow ? summary.sourceLabel : `${summary.sourceLabel} → ${summary.destinationLabel}`}
+                        </Text>
+                        <Text as="span" variant="body-xs-normal" color="subtle" FORCE__className="flow-explorer-flow-sub">
+                          {flowSubText}
+                        </Text>
+                      </div>
                     </td>
-                    <td className="flow-explorer-col-count">
+                    <td className="flow-explorer-col-count" title={ruleLabels.join(', ')}>
                       <Text as="span" variant="body-sm-normal" FORCE__className="flow-explorer-mono">
                         {summary.flows.length}
                       </Text>
@@ -482,6 +647,23 @@ export function FlowExplorerTable({
                     <td className="flow-explorer-col-num">
                       <ReductionValue inValue={valueFor(summary, unit, 'in')} outValue={valueFor(summary, unit, 'out')} />
                     </td>
+                    <td className="flow-explorer-col-flowstatus">
+                      <Text
+                        as="span"
+                        variant="body-sm-normal"
+                        FORCE__className={`flow-explorer-flow-status flow-explorer-flow-status--${HEALTH_APPEARANCE[displayHealth]}`}
+                      >
+                        {flowStatus?.status}
+                      </Text>
+                    </td>
+                    {/* Empty for a flow with nothing wrong — this column exists to carry a fault, and
+                        filling it with reassurance on every healthy row would bury the few rows that
+                        have something to say. The tooltip still explains any row. */}
+                    <td className="flow-explorer-col-details" title={flowStatus?.title}>
+                      <Text as="span" variant="body-sm-normal" color="subtle" FORCE__className="flow-explorer-flow-detail">
+                        {flowStatus?.detail}
+                      </Text>
+                    </td>
                     <td className="flow-explorer-col-expand">{isExpanded ? <ChevronDown /> : <ChevronRight />}</td>
                   </tr>
                   {/* Always mounted (not conditionally rendered on `isExpanded`) so the
@@ -498,7 +680,9 @@ export function FlowExplorerTable({
                         without needing to measure it in JS. The content `<td>` then starts at
                         exactly the same x-position as the Flow column/row label above it. */}
                     <td className="flow-explorer-col-status" aria-hidden="true" />
-                    <td className="flow-explorer-expand-content" colSpan={8}>
+                    {/* Spans every column but the status rail: Compact now runs 11 columns, so this
+                        is 10 rather than the 8 it was before Status and Details arrived. */}
+                    <td className="flow-explorer-expand-content" colSpan={10}>
                       <div className={`flow-explorer-expand-anim${isExpanded ? ' is-open' : ''}`}>
                         <div className="flow-explorer-expand-anim-inner" inert={!isExpanded} aria-hidden={!isExpanded}>
                           <div className="flow-explorer-expand-anim-content">
@@ -521,7 +705,7 @@ export function FlowExplorerTable({
             })}
             {rows.length === 0 && (
               <tr className="flow-explorer-empty-row">
-                <td colSpan={9}>
+                <td colSpan={11}>
                   <Text as="span" variant="body-sm-normal" color="subtle">
                     {search.trim() ? 'No flows match your search.' : 'No flows match the current status filter.'}
                   </Text>

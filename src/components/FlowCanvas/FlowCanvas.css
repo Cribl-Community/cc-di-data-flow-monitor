@@ -2,7 +2,10 @@
   position: relative;
   flex: 1;
   overflow: auto;
-  padding: token('spacing.xl') token('spacing.2xl');
+  /* No top padding: it lives on `.flow-lane-header` instead, so the sticky header starts at the
+     very top of the scroll content. Left where it was, cards scrolled up into the padding band and
+     were visible *above* the header, which no background on the header itself can cover. */
+  padding: 0 token('spacing.2xl') token('spacing.xl');
 }
 
 .flow-canvas-edges {
@@ -20,14 +23,17 @@
   align-items: stretch;
   gap: 72px;
   width: 100%;
-  /* Reserves clear space above every node for lane-skipping edge detours (see geometry.ts) — just
-     enough for that (the detour math itself, `topClearY` in FlowCanvas.tsx, clears a dynamic 30px
-     above whatever the lane headers' own measured top turns out to be, so it adapts to this value
-     rather than assuming it). Previously 56px, which read as a large, visibly unused gap between
-     the top bar and the lane headings below it on the common case of a canvas with no detours
-     actually using that space. */
-  padding-top: 28px;
-  z-index: 1;
+  /* No top padding. It used to reserve 28px above the lanes for lane-skipping edge detours to
+     route through, but once the lane headers became sticky that band stopped being worth anything:
+     a line drawn up there is behind an opaque header at any scroll depth, and the reserved strip
+     was exactly why the headers visibly slid 28px before pinning. `topClearY` (FlowCanvas.tsx)
+     routes those detours between the headers and the first card instead, which is a band that is
+     actually on screen. */
+  /* Above the capture glyphs (`.capture-icon`, z-index 3), which are siblings of this container
+     rather than children of it: this element's own z-index is what their 3 is compared against, so
+     at 1 they painted over the pinned header band. They sit in the gaps between lanes, where
+     nothing in here reaches except that band — which is exactly what should cover them. */
+  z-index: 5;
 }
 
 .flow-lane {
@@ -67,10 +73,31 @@
   max-width: 380px;
 }
 
+/* Pinned to the top of the scrolling canvas, so a lane's own search box is reachable after
+   scrolling down a long lane instead of having to scroll back up to it. `.flow-canvas` is the
+   scrollport (`overflow: auto`), so `top: 0` parks each header at the top of the visible area. The
+   opaque background is required — without it the cards scroll visibly through the header — and is
+   the canvas's own `color.background.application` rather than the lighter panel colour, so the
+   strip reads as the page showing through rather than as a grey band sitting on it. The z-index
+   sits above the cards and the absolutely-positioned edge layer beneath them. */
 .flow-lane-header {
   display: flex;
   flex-direction: column;
   gap: token('spacing.xs');
+  position: sticky;
+  top: 0;
+  z-index: 4;
+  background: token('color.background.application');
+  /* Two offset copies of the header's own box, left and right, filling the inter-lane gaps with
+     the same background — so the pinned strip is one unbroken band across the canvas rather than
+     six separate blocks with edges running between them. 48px covers the 72px gap from both
+     sides (and the canvas's own side padding at the two ends) with room to spare; overlap between
+     neighbours is harmless, since every copy is the same colour. */
+  box-shadow:
+    48px 0 0 token('color.background.application'),
+    -48px 0 0 token('color.background.application');
+  padding-top: token('spacing.xl');
+  padding-bottom: token('spacing.xs');
 }
 
 .flow-lane-title {
@@ -98,7 +125,9 @@
   padding: 0 token('spacing.sm');
   border: token('border.default');
   border-radius: token('radius.md');
-  background: token('color.background.panel.solid');
+  /* Transparent, not panel-coloured: the border already separates the box from the canvas, and a
+     filled one read as a grey slab against a page that is not grey. */
+  background: transparent;
   color: token('color.foreground.placeholder');
 }
 
@@ -177,8 +206,11 @@
     stroke-width token('motion.duration.medium.1') token('motion.easing.standard');
 }
 
-/* `color` is set alongside `stroke` on each variant so `.edge-line--active`'s
-   `drop-shadow(currentColor)` glow below picks up the same hue as the line itself. */
+/* One colour language for every line on the page: the status of the component the line arrives at
+   (or, for a line into Routes, of the rule that carries it) — exactly what the compact canvas's own
+   wires use, and what every card, chip and rule row already says. `color` is set alongside `stroke`
+   on each variant so `.edge-line--active`'s `drop-shadow(currentColor)` glow below picks up the same
+   hue as the line itself. */
 .edge-line--success {
   stroke: token('color.background.success.solid.default');
   color: token('color.background.success.solid.default');
@@ -199,6 +231,14 @@
   color: token('color.background.neutral.solid.default');
 }
 
+/* `idle` — a Source that runs on a schedule and is simply between runs. Deliberately its
+   own hue rather than reusing neutral grey: grey means "no data, and we can't say why",
+   and the entire point of this status is that we *can* say why. See `HEALTH_APPEARANCE`. */
+.edge-line--info {
+  stroke: token('color.background.info.solid.default');
+  color: token('color.background.info.solid.default');
+}
+
 .edge-line--dimmed {
   opacity: 0.15;
 }
@@ -214,13 +254,9 @@
   opacity: 0.4;
 }
 
-/* Real events flowing through this specific connection right now — see `edgeSourceIds`
-   (`FlowCanvas.tsx`) for exactly what "flowing" means per edge shape. A configured-but-currently-
-   inactive connection instead gets the plain `.edge-line--default` (grey) class above, applied at
-   the same render call. */
-.edge-line--config {
-  stroke: token('color.background.accent.solid.default');
-}
+/* `.edge-line--config` (accent blue for "traffic observed here") is deliberately gone: a line's
+   colour is its status now, and observed traffic is carried by the flow animation instead — see the
+   `active` flag in `FlowCanvas.tsx`, which still means exactly what it always did. */
 
 /* Route rule rows' own end-to-end hover highlight — same visual values as `.node-card--highlighted`/
    `.node-card--dimmed` above, reused here under their own class names since a rule `<li>` isn't a
@@ -235,12 +271,9 @@
   opacity: 0.35;
 }
 
-/* Wraps a rule row's own Enabled/Disabled square and its (optional) Final tag as one right-aligned
-   group — `margin-left: auto` lives on this wrapper, not on `.route-rule-final` itself, which
-   already carries its own `margin-left: auto` for the no-square case. Since the wrapper hugs only
-   its own two children (no `flex-grow`), Final's own auto-margin has no extra space left to
-   consume once it's inside here, so the two sit flush together with just this wrapper's own small
-   `gap` — not fighting each other, not double-pushed apart. */
+/* Right-aligns a rule row's trailing tag. Only `Final` lives here now that the Enabled/Disabled
+   square is gone, but the wrapper stays: `margin-left: auto` on it rather than on
+   `.route-rule-final` keeps the row's own layout the same whether or not that tag is present. */
 .route-rule-row-actions {
   display: flex;
   align-items: center;
@@ -248,10 +281,8 @@
   margin-left: auto;
 }
 
-/* Matches the Enabled/Disabled square's own fixed 16px height exactly, so the two sit at the same
-   visual size next to each other — `.route-rule-final` only sizes itself from padding + line-
-   height, with no explicit height of its own. Scoped through this wrapper (not a bare
-   `.route-rule-final` override) so nothing changes for a Final tag with no square beside it. */
+/* A fixed 16px, matching the row's other 16px glyphs — `.route-rule-final` otherwise sizes itself
+   from padding + line-height alone, which left it a pixel or two off its neighbours. */
 .route-rule-row-actions .route-rule-final {
   box-sizing: border-box;
   height: 16px;
@@ -290,46 +321,15 @@
   outline-offset: 2px;
 }
 
-/* One right-aligned group — error badge, worker-alert badge, the Enabled/Disabled square, then
-   the redirect icon — sits in `.node-card-top`'s own flex row via `margin-left: auto` on this
-   wrapper, not absolutely positioned, so it can never overlap a long label. */
+/* One right-aligned group — pin, error badge, worker-alert badge, then the redirect icon — sits in
+   `.node-card-top`'s own flex row via `margin-left: auto` on this wrapper, not absolutely
+   positioned, so it can never overlap a long label. */
 .node-card-top-actions {
   display: flex;
   align-items: center;
   gap: token('spacing.xs');
   flex-shrink: 0;
   margin-left: auto;
-}
-
-/* Enabled/Disabled, as a single letter in a colored square — real config fact
-   (`RawInput.disabled`/`RawOutput.disabled`), not an inferred status. 16x16, matching the redirect
-   icon's own *visible* 16px glyph (and the error/worker-alert badges beside it) exactly, rather
-   than that icon's larger 24x24 hit-area box — this square is a plain status indicator, not an
-   interactive control, so it has no WCAG hit-area minimum to preserve the way a real button does. */
-.node-card-status-square {
-  flex-shrink: 0;
-  width: 16px;
-  height: 16px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  border-radius: token('radius.md');
-  font-family: token('core.fontFamily.mono');
-  font-size: 11px;
-  font-weight: 700;
-  line-height: 1;
-}
-
-.node-card-status-square--enabled {
-  border: 1px solid token('color.background.success.solid.default');
-  background: token('color.background.success.subtle');
-  color: token('color.foreground.success.default');
-}
-
-.node-card-status-square--disabled {
-  border: 1px solid token('color.border.neutral.strong');
-  background: token('color.background.neutral.subtle');
-  color: token('color.foreground.subtle');
 }
 
 /* Traffic-flow animation overlays — see `FlowAnimationOverlay`/`FlowAnimationStyle`

@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { createWriteStream } from 'node:fs';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -63,9 +64,20 @@ function nextVersion(currentVersion) {
   return formatVersion({ major: version.major, minor: version.minor, patch: version.patch + 1 });
 }
 
+// Bump BEFORE building, then build here rather than from the npm script.
+//
+// The build bakes package.json's version into the bundle as `__APP_VERSION__` (vite.config.ts),
+// which is what the Help panel's About tab shows. With the bump running after `npm run build`,
+// as it used to, a plain `npm run package` would ship an artifact whose manifest said 1.0.3 and
+// whose About tab said 1.0.2 — it only ever looked right because the version had been set by hand
+// first and `--version` passed to make the bump a no-op. Doing both here means the two cannot
+// disagree however this is invoked.
 const packageInfo = JSON.parse(await readFile(packageJsonPath, 'utf8'));
 packageInfo.version = nextVersion(packageInfo.version || '0.0.0');
 await writeFile(packageJsonPath, `${JSON.stringify(packageInfo, null, 2)}\n`);
+
+console.log(`Building ${packageInfo.name} ${packageInfo.version}…`);
+execFileSync('npm', ['run', 'build'], { cwd: rootDir, stdio: 'inherit', shell: true });
 
 const tgzName = `${packageInfo.name || 'app'}-${packageInfo.version}.tgz`;
 const tgzPath = join(buildOutDir, tgzName);

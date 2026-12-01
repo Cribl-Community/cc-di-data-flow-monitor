@@ -2,6 +2,9 @@
 //
 // Confirmed against real URLs from the test org:
 //   .../stream/m/default/inputs/splunk/in_splunk_tcp
+//   .../stream/m/default/inputs/collectors/rest/rest_jsonplaceholder   (a Collector — note the
+//       extra `collectors` segment, and that the type there is the *connector* type `rest`, not
+//       the `collection` type the same Source carries everywhere else in this app)
 //   .../stream/m/default/outputs/splunk/local_splunk
 //   .../stream/m/default/pipelines/splunk_sample
 //   .../stream/m/default/routes                        (no per-rule sub-page)
@@ -66,10 +69,21 @@ export function criblConfigPath(
   kind: Extract<NodeKind, 'source' | 'pipeline' | 'prePipeline' | 'postPipeline' | 'destination' | 'outputRouter' | 'routes'>,
   id: string,
   type?: string,
+  /** Collectors only — the real connector type (`rest`, `s3`, …). See `RawInput.collectorType`. */
+  collectorType?: string,
 ): string | undefined {
   const base = `${criblOrigin()}/stream/m/${encodeURIComponent(groupId)}`;
   switch (kind) {
     case 'source':
+      // A Collector sits under an extra `collectors` segment, and is keyed there by its *connector*
+      // type — `rest`, `s3`, … — not by the `collection` type it carries everywhere else in this
+      // app (which exists because that's what Cribl's metrics split on). Confirmed against a real
+      // URL from the test org, same standard as every other path in this file. Without a known
+      // connector type there's nothing to build, so it falls through to `undefined` and the "Open
+      // in Cribl" control simply doesn't render, rather than emitting a link that 404s.
+      if (type === 'collection') {
+        return collectorType ? `${base}/inputs/collectors/${encodeURIComponent(collectorType)}/${encodeURIComponent(id)}` : undefined;
+      }
       return type ? `${base}/inputs/${encodeURIComponent(type)}/${encodeURIComponent(id)}` : undefined;
     case 'pipeline':
     case 'prePipeline':
